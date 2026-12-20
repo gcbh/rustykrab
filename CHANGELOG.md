@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.33] - 2026-12-20
+
+- Update dependencies to clear 20 security advisories; move skill signatures to ed25519-dalek 3 (#763)
+
+- Update dependencies to clear 20 security advisories; move skill signature checking to ed25519-dalek 3 and add signature tests
+
 ## [6.6.32] - 2026-11-12
 
 - Give external runs a short TMPDIR, report the build slot only for takeable items (#761)
