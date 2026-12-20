@@ -16,7 +16,8 @@ built or grant new permissions.
 
 A change is done only when your own verification on the real daemon build, an independent
 run by a fresh-context subagent you started unasked, and its findings fixed or reported
-all exist. The PR lists every behavioral change and shows, before and after, anything a
+all exist, and both runs confirm the work addresses what the person who asked for it
+meant. The PR lists every behavioral change and shows, before and after, anything a
 person would see. The rules are in [AGENTS.md](AGENTS.md), "Verification is part of the
 work". Never offer verification as a follow-up.
 

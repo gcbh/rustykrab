@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.34] - 2026-12-20
+
+- Verification confirms the intent: say whether the work does what was asked (#762)
+
 ## [6.6.33] - 2026-12-20
 
 - Update dependencies to clear 20 security advisories; move skill signatures to ed25519-dalek 3 (#763)

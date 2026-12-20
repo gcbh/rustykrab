@@ -40,6 +40,16 @@ of the work, without being asked; Geoff should never have to request one (Geoff,
 3. **Its findings fixed,** verified again and rechecked by it, or listed as open in the PR
    and in your report to Geoff, in its words.
 4. **The pre-commit checks in `CLAUDE.md` passing.**
+5. **The intent confirmed** (Geoff, 19 December 2026: "a confirmation and check on intent --
+   that the intent of the session and the engineer is being addressed accurately in the work
+   being done"). Quote the request in the requester's words (the session's messages, the
+   issue, the PR's claim), say in a sentence what they meant, and compare the change as built
+   and observed with it. Answer `Intent: addressed`, `partly — <what is missing>` or
+   `not addressed — <why>`, naming what was asked for and left out and what was done without
+   being asked. Checks that pass do not settle this. When the request changed during the
+   session, the latest instruction stands; when you cannot tell what was meant, ask before
+   you build. The independent run gets the request word for word and judges the intent
+   itself; a difference between its answer and yours is a finding.
 
 If one of these cannot be done, stop and tell Geoff which and why. Do not report the work
 as finished or ask for review with one missing. Never touch the live instance, its data or
@@ -57,6 +67,8 @@ The PR description carries, under those headings:
   screenshot, or the message text for a chat channel). The merge does not wait for Geoff's
   approval of it. The independent run checks both lists against the diff for omissions.
 - **Verification.** Your record from step 1, the independent report, and what remains open.
+- **Intent.** The request quoted, and the answer from step 5, yours and the independent
+  run's.
 
 ## Architecture maintenance is required
 
