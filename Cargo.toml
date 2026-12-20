@@ -67,7 +67,7 @@ croner = "3"
 iana-time-zone = "0.1"
 
 # Cryptography
-ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
+ed25519-dalek = { version = "3", features = ["serde"] }
 rand = "0.9"
 hmac = "0.12"
 sha2 = "0.10"
