@@ -3608,11 +3608,17 @@ wait
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        assert_ne!(
-            group_of(child),
-            Some(agent),
-            "the child left the agent's group"
-        );
+        // The script records the child's pid as soon as it forks it, which
+        // can be before `perl` has run `setpgrp`: wait for the move instead
+        // of reading the group once.
+        let forked = std::time::Instant::now();
+        while group_of(child) == Some(agent) {
+            assert!(
+                forked.elapsed() < Duration::from_secs(10),
+                "the child never left the agent's group"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         (run, agent, child)
     }
 

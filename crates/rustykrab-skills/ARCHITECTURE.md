@@ -29,7 +29,7 @@ custom souls.
 | `skill_md.rs` | 396 | Frontmatter parsing (`split_frontmatter`, shared with `agents.rs`), requirement validation, `impl Skill for SkillMd` |
 | `skill.rs` | 111 | `Skill` trait, `SkillManifest`, `SkillRegistry` (RwLock interior mutability) |
 | `loader.rs` | 106 | Directory scan and single-file load |
-| `verify.rs` | 78 | `SkillVerifier` — ed25519 over trusted publisher keys |
+| `verify.rs` | 159 | `SkillVerifier` — ed25519 over trusted publisher keys |
 
 ## Design
 
