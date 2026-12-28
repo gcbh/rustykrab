@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Update `xcap` to 0.10, which brings `zbus` 6.9 and clears RUSTSEC-2026-0724 (optional `computer-use` feature, Linux only)
+
 ## [6.6.34] - 2026-12-20
 
 - Verification confirms the intent: say whether the work does what was asked (#762)
