@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- List skills by name, so the system prompt keeps its cached prefix across restarts
+- Log Ollama load, prompt and generation timings, and prompt-cache use for Claude and Codex runs and model turns; read Codex's cached tokens, which were always recorded as 0
+
 ## [6.6.34] - 2026-12-20
 
 - Verification confirms the intent: say whether the work does what was asked (#762)

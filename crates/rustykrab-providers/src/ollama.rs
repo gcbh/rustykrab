@@ -421,7 +421,14 @@ impl OllamaProvider {
                 let ollama_resp: OllamaResponse = serde_json::from_str(&raw_body).map_err(|e| {
                     Error::ModelProvider(format!("failed to parse Ollama response: {e}"))
                 })?;
+                let timings = ollama_resp.timings;
                 let response = Self::parse_response(&self.model, ollama_resp)?;
+                timings.log(
+                    &self.model,
+                    &response.usage,
+                    None,
+                    request_start.elapsed().as_millis() as u64,
+                );
 
                 // Debug: dump raw response when message text is empty
                 // despite having completion tokens.
@@ -1276,6 +1283,7 @@ impl ModelProvider for OllamaProvider {
         // Retry the initial connection with the same backoff as the non-streaming path.
         let mut last_err = None;
         let mut resp = None;
+        let request_start = std::time::Instant::now();
         for attempt in 0..=MAX_RETRIES {
             if attempt > 0 {
                 let delay = retry_delay(RETRY_BASE_DELAY, attempt);
@@ -1342,6 +1350,8 @@ impl ModelProvider for OllamaProvider {
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut prompt_eval_count: u32 = 0;
         let mut eval_count: u32 = 0;
+        let mut timings = OllamaTimings::default();
+        let mut first_output_ms: Option<u64> = None;
         let mut done_reason: Option<String> = None;
         // Ollama's last chunk says `done`; a stream that ends without it
         // was cut off.
@@ -1416,6 +1426,8 @@ impl ModelProvider for OllamaProvider {
 
                 if let Some(ref content) = stream_chunk.message.content {
                     if !content.is_empty() {
+                        first_output_ms
+                            .get_or_insert_with(|| request_start.elapsed().as_millis() as u64);
                         full_text.push_str(content);
                         on_event(StreamEvent::TextDelta(content.clone()));
                     }
@@ -1424,6 +1436,8 @@ impl ModelProvider for OllamaProvider {
                 // Collect tool calls from the final chunk.
                 if let Some(tcs) = stream_chunk.message.tool_calls {
                     for tc in tcs {
+                        first_output_ms
+                            .get_or_insert_with(|| request_start.elapsed().as_millis() as u64);
                         tool_calls.push(ToolCall {
                             id: Uuid::new_v4().to_string(),
                             name: tc.function.name,
@@ -1436,6 +1450,7 @@ impl ModelProvider for OllamaProvider {
                     saw_done = true;
                     prompt_eval_count = stream_chunk.prompt_eval_count.unwrap_or(0);
                     eval_count = stream_chunk.eval_count.unwrap_or(0);
+                    timings = stream_chunk.timings;
                     done_reason = stream_chunk.done_reason;
                 }
             }
@@ -1491,6 +1506,12 @@ impl ModelProvider for OllamaProvider {
             stop_reason,
             text: accompanying_text,
         };
+        timings.log(
+            &self.model,
+            &response.usage,
+            first_output_ms,
+            request_start.elapsed().as_millis() as u64,
+        );
 
         // Debug: dump response info when message text is empty
         // despite having completion tokens.
@@ -1574,11 +1595,53 @@ struct OllamaToolDef {
     parameters: serde_json::Value,
 }
 
+/// What Ollama says a reply spent its time on, in nanoseconds.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+struct OllamaTimings {
+    #[serde(default)]
+    load_duration: Option<i64>,
+    #[serde(default)]
+    prompt_eval_duration: Option<i64>,
+    #[serde(default)]
+    eval_duration: Option<i64>,
+}
+
+impl OllamaTimings {
+    /// One log line per reply. A long prompt evaluated in very little time
+    /// was mostly served from the runner's cached prefix; a full-length one
+    /// means the prefix was lost. `first_output_ms` is what the caller waited
+    /// for the first text or tool call, known only when streaming.
+    fn log(&self, model: &str, usage: &Usage, first_output_ms: Option<u64>, elapsed_ms: u64) {
+        let ms = |nanos: Option<i64>| nanos.map(|n| n / 1_000_000);
+        tracing::info!(
+            model,
+            prompt_tokens = usage.prompt_tokens,
+            output_tokens = usage.completion_tokens,
+            load_ms = ms(self.load_duration),
+            prompt_eval_ms = ms(self.prompt_eval_duration),
+            eval_ms = ms(self.eval_duration),
+            prompt_tokens_per_sec = per_second(usage.prompt_tokens, self.prompt_eval_duration),
+            output_tokens_per_sec = per_second(usage.completion_tokens, self.eval_duration),
+            first_output_ms,
+            elapsed_ms,
+            "Ollama reply timings"
+        );
+    }
+}
+
+/// Whole tokens per second, or `None` when Ollama gave no duration.
+fn per_second(tokens: u32, nanos: Option<i64>) -> Option<u64> {
+    let nanos = nanos.filter(|n| *n > 0)?;
+    Some((f64::from(tokens) * 1e9 / nanos as f64).round() as u64)
+}
+
 #[derive(Deserialize)]
 struct OllamaResponse {
     message: OllamaResponseMessage,
     prompt_eval_count: Option<u32>,
     eval_count: Option<u32>,
+    #[serde(flatten)]
+    timings: OllamaTimings,
     /// Fix #192: parse done_reason to detect truncation.
     #[serde(default)]
     done_reason: Option<String>,
@@ -1601,6 +1664,8 @@ struct OllamaStreamChunk {
     prompt_eval_count: Option<u32>,
     #[serde(default)]
     eval_count: Option<u32>,
+    #[serde(flatten)]
+    timings: OllamaTimings,
 }
 
 #[derive(Deserialize)]
@@ -1996,6 +2061,26 @@ fn model_supports_vision(model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_timings_are_read_and_never_required() {
+        let timed: OllamaResponse = serde_json::from_str(
+            r#"{"message":{"content":"hi"},"done":true,"total_duration":9,"load_duration":2000000,
+                "prompt_eval_count":1000,"prompt_eval_duration":2000000000,"eval_count":50,"eval_duration":1000000000}"#,
+        )
+        .unwrap();
+        assert_eq!(timed.timings.load_duration, Some(2_000_000));
+        assert_eq!(
+            per_second(1000, timed.timings.prompt_eval_duration),
+            Some(500)
+        );
+        assert_eq!(per_second(50, timed.timings.eval_duration), Some(50));
+
+        let bare: OllamaStreamChunk =
+            serde_json::from_str(r#"{"message":{"content":"hi"},"done":false}"#).unwrap();
+        assert_eq!(per_second(50, bare.timings.eval_duration), None);
+        assert_eq!(per_second(50, Some(0)), None);
+    }
     use chrono::Utc;
 
     /// Tool-block size used by the trimming tests. Chosen so that

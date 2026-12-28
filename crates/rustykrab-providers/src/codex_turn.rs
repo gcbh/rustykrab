@@ -134,6 +134,7 @@ impl CodexCliProvider {
         if let Some(model) = &self.model {
             cmd.args(["--model", model]);
         }
+        let started = std::time::Instant::now();
         let deadline = tokio::time::Instant::now() + self.timeout;
         let mut child = crate::cli_process::spawn(&mut cmd, deadline)
             .await
@@ -175,13 +176,18 @@ impl CodexCliProvider {
             .find(|v| v["type"] == "turn.completed")
             .map(|v| v["usage"].clone())
             .unwrap_or_default();
+        crate::PromptUsage::from_codex(&usage).log_turn(
+            self.name(),
+            self.model.as_deref(),
+            started.elapsed().as_millis() as u64,
+        );
         parse_response(response, usage, tools, choice)
     }
 }
 
 fn parse_response(
     mut response: Value,
-    usage: Value,
+    mut usage: Value,
     tools: &[ToolSchema],
     choice: ToolChoice,
 ) -> Result<ModelResponse, Error> {
@@ -194,6 +200,11 @@ fn parse_response(
                 Error::ModelBadRequest("Codex host arguments are invalid JSON".into())
             })?;
         }
+    }
+    // `parse_turn` reads Claude's field name. As with the other OpenAI-shaped
+    // providers, the cached tokens stay counted in the prompt.
+    if let Some(cached) = usage.get("cached_input_tokens").cloned() {
+        usage["cache_read_input_tokens"] = cached;
     }
     crate::claude_cli::parse_turn(
         &json!({"structured_output":response,"usage":usage}),
@@ -273,7 +284,7 @@ else:
     pathlib.Path(__file__).with_suffix('.capture.json').write_text(json.dumps({'args':args,'prompt':prompt}))
     path=args[args.index('--output-last-message')+1]
     pathlib.Path(path).write_text(json.dumps({'text':'Inspecting calendar','host_requests':[{'name':'caldav','arguments':json.dumps({'action':'list_events'})}]}))
-    print(json.dumps({'type':'turn.completed','usage':{'input_tokens':19,'output_tokens':11}}))
+    print(json.dumps({'type':'turn.completed','usage':{'input_tokens':19,'cached_input_tokens':12,'output_tokens':11}}))
 "#).unwrap();
         std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
         let work = root.path().join("turns");
@@ -295,6 +306,7 @@ else:
             .unwrap();
         assert_eq!(response.usage.prompt_tokens, 19);
         assert_eq!(response.usage.completion_tokens, 11);
+        assert_eq!(response.usage.cache_read_tokens, 12);
         assert!(response.message.content.has_tool_calls());
         let capture: Value =
             serde_json::from_slice(&std::fs::read(command.with_extension("capture.json")).unwrap())

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use rustykrab_core::types::ToolSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use crate::skill_md::SkillMd;
@@ -33,8 +33,11 @@ pub struct SkillManifest {
 
 #[derive(Default)]
 struct Inner {
-    skills: HashMap<String, Arc<dyn Skill>>,
-    md_skills_map: HashMap<String, Arc<SkillMd>>,
+    // Ordered by name: the catalog is rendered near the top of the system
+    // prompt, so an order that varied between processes would discard the
+    // model's cached prefix.
+    skills: BTreeMap<String, Arc<dyn Skill>>,
+    md_skills_map: BTreeMap<String, Arc<SkillMd>>,
 }
 
 /// Registry that holds all available skills.
@@ -85,7 +88,7 @@ impl SkillRegistry {
         g.md_skills_map.get(id).cloned()
     }
 
-    /// List all SKILL.md skills (for XML catalog injection).
+    /// List all SKILL.md skills by name (for XML catalog injection).
     pub fn md_skills(&self) -> Vec<Arc<SkillMd>> {
         let g = self.inner.read().expect("SkillRegistry poisoned");
         g.md_skills_map.values().cloned().collect()
@@ -107,5 +110,35 @@ impl SkillRegistry {
 impl Default for SkillRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skills_are_listed_by_name_whatever_order_they_were_registered_in() {
+        let names: Vec<String> = (0..20).map(|n| format!("skill-{n:02}")).collect();
+        let registry = SkillRegistry::new();
+        for name in names.iter().rev() {
+            registry.register_md(Arc::new(SkillMd {
+                path: Default::default(),
+                frontmatter: toml::from_str(&format!("name = \"{name}\"")).unwrap(),
+                raw_body: String::new(),
+                validation: crate::skill_md::RequirementValidation {
+                    missing_env: Vec::new(),
+                    missing_bins: Vec::new(),
+                },
+            }));
+        }
+        let listed: Vec<String> = registry
+            .md_skills()
+            .iter()
+            .map(|s| s.frontmatter.name.clone())
+            .collect();
+        assert_eq!(listed, names);
+        let ids: Vec<String> = registry.list().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, names);
     }
 }
