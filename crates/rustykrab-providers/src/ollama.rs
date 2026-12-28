@@ -841,6 +841,10 @@ impl OllamaProvider {
     }
 
     fn parse_response(model: &str, resp: OllamaResponse) -> Result<ModelResponse> {
+        let cache_read_tokens = resp
+            .timings
+            .cached(resp.prompt_eval_count.unwrap_or(0))
+            .unwrap_or(0);
         let msg = resp.message;
 
         // Fix #192: parse done_reason to detect truncation.
@@ -872,6 +876,7 @@ impl OllamaProvider {
                     usage: Usage {
                         prompt_tokens: resp.prompt_eval_count.unwrap_or(0),
                         completion_tokens: resp.eval_count.unwrap_or(0),
+                        cache_read_tokens,
                         ..Default::default()
                     },
                     stop_reason: StopReason::ToolUse,
@@ -897,6 +902,7 @@ impl OllamaProvider {
             usage: Usage {
                 prompt_tokens: resp.prompt_eval_count.unwrap_or(0),
                 completion_tokens: resp.eval_count.unwrap_or(0),
+                cache_read_tokens,
                 ..Default::default()
             },
             stop_reason,
@@ -1501,6 +1507,7 @@ impl ModelProvider for OllamaProvider {
             usage: Usage {
                 prompt_tokens: prompt_eval_count,
                 completion_tokens: eval_count,
+                cache_read_tokens: timings.cached(prompt_eval_count).unwrap_or(0),
                 ..Default::default()
             },
             stop_reason,
@@ -1595,32 +1602,53 @@ struct OllamaToolDef {
     parameters: serde_json::Value,
 }
 
-/// What Ollama says a reply spent its time on, in nanoseconds.
+/// What Ollama says a reply spent its time on, in nanoseconds, and how much of
+/// the prompt it had cached. Only logged, so a value of an unexpected type
+/// reads as absent and never fails the reply.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 struct OllamaTimings {
-    #[serde(default)]
-    load_duration: Option<i64>,
-    #[serde(default)]
-    prompt_eval_duration: Option<i64>,
-    #[serde(default)]
-    eval_duration: Option<i64>,
+    #[serde(default, deserialize_with = "whole_number")]
+    load_duration: Option<u64>,
+    #[serde(default, deserialize_with = "whole_number")]
+    prompt_eval_duration: Option<u64>,
+    #[serde(default, deserialize_with = "whole_number")]
+    eval_duration: Option<u64>,
+    #[serde(default, deserialize_with = "whole_number")]
+    prompt_eval_cached_count: Option<u64>,
+}
+
+fn whole_number<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?.as_u64())
 }
 
 impl OllamaTimings {
-    /// One log line per reply. A long prompt evaluated in very little time
-    /// was mostly served from the runner's cached prefix; a full-length one
-    /// means the prefix was lost. `first_output_ms` is what the caller waited
-    /// for the first text or tool call, known only when streaming.
+    /// Prompt tokens served from the runner's cache, `None` when this Ollama
+    /// does not report them.
+    fn cached(&self, prompt_tokens: u32) -> Option<u32> {
+        let cached = u32::try_from(self.prompt_eval_cached_count?).unwrap_or(u32::MAX);
+        Some(cached.min(prompt_tokens))
+    }
+
+    /// One log line per completed reply. Prompt speed counts only the tokens
+    /// evaluated, so it is left out when the cached count is not known.
+    /// `first_output_ms` is what the caller waited for the first text or tool
+    /// call, known only when streaming.
     fn log(&self, model: &str, usage: &Usage, first_output_ms: Option<u64>, elapsed_ms: u64) {
-        let ms = |nanos: Option<i64>| nanos.map(|n| n / 1_000_000);
+        let ms = |nanos: Option<u64>| nanos.map(|n| n / 1_000_000);
+        let cached = self.cached(usage.prompt_tokens);
+        let evaluated = cached.map(|cached| usage.prompt_tokens - cached);
         tracing::info!(
             model,
             prompt_tokens = usage.prompt_tokens,
+            cached_tokens = cached,
             output_tokens = usage.completion_tokens,
             load_ms = ms(self.load_duration),
             prompt_eval_ms = ms(self.prompt_eval_duration),
             eval_ms = ms(self.eval_duration),
-            prompt_tokens_per_sec = per_second(usage.prompt_tokens, self.prompt_eval_duration),
+            prompt_tokens_per_sec =
+                evaluated.and_then(|tokens| per_second(tokens, self.prompt_eval_duration)),
             output_tokens_per_sec = per_second(usage.completion_tokens, self.eval_duration),
             first_output_ms,
             elapsed_ms,
@@ -1630,7 +1658,7 @@ impl OllamaTimings {
 }
 
 /// Whole tokens per second, or `None` when Ollama gave no duration.
-fn per_second(tokens: u32, nanos: Option<i64>) -> Option<u64> {
+fn per_second(tokens: u32, nanos: Option<u64>) -> Option<u64> {
     let nanos = nanos.filter(|n| *n > 0)?;
     Some((f64::from(tokens) * 1e9 / nanos as f64).round() as u64)
 }
@@ -2066,7 +2094,7 @@ mod tests {
     fn reply_timings_are_read_and_never_required() {
         let timed: OllamaResponse = serde_json::from_str(
             r#"{"message":{"content":"hi"},"done":true,"total_duration":9,"load_duration":2000000,
-                "prompt_eval_count":1000,"prompt_eval_duration":2000000000,"eval_count":50,"eval_duration":1000000000}"#,
+                "prompt_eval_count":1000,"prompt_eval_duration":2000000000,"prompt_eval_cached_count":900,"eval_count":50,"eval_duration":1000000000}"#,
         )
         .unwrap();
         assert_eq!(timed.timings.load_duration, Some(2_000_000));
@@ -2075,6 +2103,25 @@ mod tests {
             Some(500)
         );
         assert_eq!(per_second(50, timed.timings.eval_duration), Some(50));
+
+        assert_eq!(timed.timings.cached(1000), Some(900));
+
+        for odd in [
+            "1.5",
+            "1000000000.0",
+            "\"1s\"",
+            "-1",
+            "null",
+            "99999999999999999999",
+        ] {
+            let reply = format!(
+                r#"{{"message":{{"content":"hi"}},"done":true,"eval_duration":{odd},"prompt_eval_cached_count":{odd}}}"#
+            );
+            let whole: OllamaResponse = serde_json::from_str(&reply).expect(odd);
+            let chunk: OllamaStreamChunk = serde_json::from_str(&reply).expect(odd);
+            assert_eq!(whole.timings.eval_duration, None, "{odd}");
+            assert_eq!(chunk.timings.cached(10), None, "{odd}");
+        }
 
         let bare: OllamaStreamChunk =
             serde_json::from_str(r#"{"message":{"content":"hi"},"done":false}"#).unwrap();

@@ -15,9 +15,10 @@ pub struct PromptUsage {
     pub prompt: u64,
     /// The part of `prompt` read from the provider's cache.
     pub cache_read: u64,
-    /// The part of `prompt` written to the cache. Codex does not report it.
+    /// The part of `prompt` written to the cache.
     pub cache_write: u64,
-    pub output: u64,
+    /// `None` when only early, partial counts were reported.
+    pub output: Option<u64>,
 }
 
 impl PromptUsage {
@@ -31,8 +32,29 @@ impl PromptUsage {
                 .saturating_add(cache_write),
             cache_read,
             cache_write,
-            output: count(usage, "output_tokens"),
+            output: Some(count(usage, "output_tokens")),
         }
+    }
+
+    /// A Claude Code result envelope's `modelUsage`: totals per model for the
+    /// whole session, subagents included. `None` when the envelope has none.
+    pub fn from_claude_models(models: &Value) -> Option<Self> {
+        models
+            .as_object()?
+            .values()
+            .map(|model| {
+                let cache_read = count(model, "cacheReadInputTokens");
+                let cache_write = count(model, "cacheCreationInputTokens");
+                Self {
+                    prompt: count(model, "inputTokens")
+                        .saturating_add(cache_read)
+                        .saturating_add(cache_write),
+                    cache_read,
+                    cache_write,
+                    output: Some(count(model, "outputTokens")),
+                }
+            })
+            .reduce(Self::plus)
     }
 
     /// A Codex `turn.completed` event's `usage` object.
@@ -40,8 +62,8 @@ impl PromptUsage {
         Self {
             prompt: count(usage, "input_tokens"),
             cache_read: count(usage, "cached_input_tokens"),
-            cache_write: 0,
-            output: count(usage, "output_tokens"),
+            cache_write: count(usage, "cache_write_input_tokens"),
+            output: Some(count(usage, "output_tokens")),
         }
     }
 
@@ -51,7 +73,10 @@ impl PromptUsage {
             prompt: self.prompt.saturating_add(other.prompt),
             cache_read: self.cache_read.saturating_add(other.cache_read),
             cache_write: self.cache_write.saturating_add(other.cache_write),
-            output: self.output.saturating_add(other.output),
+            output: self
+                .output
+                .zip(other.output)
+                .map(|(a, b)| a.saturating_add(b)),
         }
     }
 
@@ -92,8 +117,9 @@ mod tests {
             "cache_read_input_tokens":80,"cache_creation_input_tokens":10}));
         assert_eq!((claude.prompt, claude.cached_percent()), (100, Some(80)));
         let codex = PromptUsage::from_codex(
-            &json!({"input_tokens":100,"cached_input_tokens":80,"output_tokens":5}),
+            &json!({"input_tokens":100,"cached_input_tokens":80,"cache_write_input_tokens":7,"output_tokens":5}),
         );
+        assert_eq!(codex.cache_write, 7);
         assert_eq!((codex.prompt, codex.cached_percent()), (100, Some(80)));
         assert_eq!(claude.plus(codex).cache_read, 160);
     }
