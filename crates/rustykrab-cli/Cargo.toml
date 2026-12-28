@@ -44,7 +44,7 @@ libc.workspace = true
 # Off by default — pulls in X11/Wayland system dependencies. Enable with
 # `--features computer-use`.
 enigo = { version = "0.6", optional = true }
-xcap = { version = "0.10", optional = true }
+xcap = { version = "0.9", optional = true }
 
 [features]
 default = ["embeddings"]
