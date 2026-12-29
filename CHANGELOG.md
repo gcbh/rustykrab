@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.36] - 2026-12-29
+
+- List skills in a fixed order; record cache use and model timings (#764)
+
+- List skills by name, so the system prompt keeps its cached prefix across restarts
+- Log Ollama load, prompt and generation timings, and prompt-cache use for Claude and Codex runs and model turns; read Codex's cached tokens, which were always recorded as 0
+
 ## [6.6.35] - 2026-12-28
 
 - Update zbus for RUSTSEC-2026-0724 (#765)

@@ -908,6 +908,7 @@ impl ExternalWorker {
     ) {
         let root = self.logs_root();
         let path = root.join(format!("{}.jsonl", file_id(run)));
+        let usage = crate::run_usage::read(self.config.kind, &output.stdout);
         let written = (|| -> std::io::Result<()> {
             use std::io::Write as _;
             std::fs::create_dir_all(&root)?;
@@ -955,10 +956,24 @@ impl ExternalWorker {
                 "invocation_id": invocation_id,
                 "kind": self.config.kind.as_str(),
                 "observed": crate::native_observation::observe(self.config.kind, &output.stdout, capture_complete),
+                "usage": usage,
             });
             writeln!(file, "{summary}")?;
             Ok(())
         })();
+        if let Some(u) = usage {
+            tracing::info!(
+                worker = %self.name,
+                run = %run,
+                kind = self.config.kind.as_str(),
+                prompt_tokens = u.prompt,
+                cache_read_tokens = u.cache_read,
+                cache_write_tokens = u.cache_write,
+                cached_percent = u.cached_percent(),
+                output_tokens = u.output,
+                "external run usage"
+            );
+        }
         match written {
             Ok(()) => {
                 self.logs

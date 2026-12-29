@@ -788,7 +788,7 @@ pub(crate) fn resolve_skill_for_task(
     }
 
     // Longest name first; alphabetical as the tiebreak so the result is stable
-    // across runs even if the registry's HashMap iteration order changes.
+    // whatever order the skills came in.
     candidates.sort_by(|a, b| {
         b.frontmatter
             .name
