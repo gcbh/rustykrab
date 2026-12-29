@@ -994,6 +994,7 @@ mod tests {
                 capability: None,
                 project_context: None,
                 investigation: None,
+                previous: None,
             };
             let returned = worker.run(brief).await.unwrap();
             let reports = backend

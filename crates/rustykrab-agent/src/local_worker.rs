@@ -58,6 +58,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use rustykrab_control::capability_proof::OPERATION_PROBE;
 use rustykrab_control::errors::{GapKind, ProviderProblem};
+use rustykrab_control::previous_run;
 use rustykrab_control::progress::{StepLedger, DEFAULT_STALL_STEPS};
 use rustykrab_control::worker::{
     Brief, RunFailure, RunUsage, Worker, WorkerCapabilities, COMMAND_RUN,
@@ -1144,7 +1145,7 @@ impl Worker for LocalWorker {
         self.repository_shell
     }
 
-    async fn run(&self, brief: Brief) -> Result<ResultReport> {
+    async fn run(&self, mut brief: Brief) -> Result<ResultReport> {
         let review = is_read_only_review(&brief);
         if review
             && (brief.workspace.is_some()
@@ -1242,6 +1243,8 @@ impl Worker for LocalWorker {
                     .into_error()
                 })?;
         }
+        let recalls = !review && ceiling.iter().any(|name| name == "recall_peek");
+        brief.previous = previous_runs(&brief, recalls, self.run_logs.clone()).await;
         // Shutdown interrupts the run where it is; the worktree still goes.
         let result = tokio::select! {
             result = self.run_in(brief.clone(), host_tools, ceiling, activate) => result,
@@ -1462,6 +1465,12 @@ impl LocalWorker {
                 }
             }
         }
+        if let (Some(recall), Some(previous)) = (&recall, &brief.previous) {
+            for (run, text) in &previous.recall {
+                self.keep(&conv).await;
+                recall.append(conv_id, &format!("PREVIOUS RUN {run}:\n{text}"));
+            }
+        }
         self.keep(&conv).await;
         // The session log goes by the id the controller asks for.
         let log_id = brief.run.clone().unwrap_or_else(|| conv_id.to_string());
@@ -1632,6 +1641,46 @@ fn report_from_text(text: &str, full_report: bool) -> ResultReport {
     }
 }
 
+/// What this item's earlier runs left, where a local run can read it: in its
+/// own worktree (its shell and file tools reach nothing else), ignored by
+/// git there; in its recall archive without one; else the digest alone.
+async fn previous_runs(
+    brief: &Brief,
+    recalls: bool,
+    logs: Option<std::path::PathBuf>,
+) -> Option<previous_run::PreviousRuns> {
+    use previous_run::Lookup;
+    if brief.prior_evidence.is_empty() {
+        return None;
+    }
+    let whole = brief.clone();
+    tokio::task::spawn_blocking(move || {
+        let brief = whole;
+        if let Some(ws) = &brief.workspace {
+            let dir = ws.path.join(previous_run::WORKTREE_DIR);
+            if let Err(e) = previous_run::hide_from_git(&dir) {
+                return previous_run::failed(&brief, &e.to_string());
+            }
+            let previous = previous_run::prepare(&brief, &dir, Lookup::Files, logs.as_deref());
+            if previous.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            return previous;
+        }
+        let dir = std::env::temp_dir().join(format!("rustykrab-previous-{}", Uuid::new_v4()));
+        let lookup = if recalls {
+            Lookup::Recall
+        } else {
+            Lookup::Nothing
+        };
+        let previous = previous_run::prepare(&brief, &dir, lookup, logs.as_deref());
+        let _ = std::fs::remove_dir_all(&dir);
+        previous
+    })
+    .await
+    .unwrap_or_else(|e| previous_run::failed(brief, &e.to_string()))
+}
+
 fn is_read_only_review(brief: &Brief) -> bool {
     brief
         .artifact_refs
@@ -1779,18 +1828,30 @@ fn render_brief_with_context(brief: &Brief, full_report: bool, focused: bool) ->
             );
         }
     }
-    if brief.last_error.is_some() || !brief.prior_evidence.is_empty() {
+    // What only locates the earlier runs says nothing the model can use once
+    // they are handed over below.
+    let prior: Vec<_> = brief
+        .prior_evidence
+        .iter()
+        .filter(|e| match brief.last_error {
+            Some(_) => brief.previous.is_none() || e.kind != rustykrab_control::worker::RUN_LOG,
+            None => !previous_run::EVIDENCE.contains(&e.kind.as_str()),
+        })
+        .collect();
+    if brief.last_error.is_some() || !prior.is_empty() {
         let _ = writeln!(out, "repair: an earlier attempt at this item failed");
         if let Some(err) = &brief.last_error {
             let _ = writeln!(out, "  last_error: {}", one_line(err, LINE_MAX));
         }
-        if !brief.prior_evidence.is_empty() {
-            let refs = brief
-                .prior_evidence
+        if !prior.is_empty() {
+            let refs = prior
                 .iter()
                 .map(|e| one_line(&format!("{}:{}", e.kind, e.reference), LINE_MAX));
             let _ = writeln!(out, "  prior_evidence: {}", list(refs));
         }
+    }
+    if let Some(previous) = &brief.previous {
+        out.push_str(&previous.section);
     }
     if let Some(kit) = &brief.investigation {
         out.push_str(&rustykrab_control::investigate::bundle::brief_section(kit));
@@ -2543,6 +2604,7 @@ mod tests {
             capability: None,
             project_context: None,
             investigation: None,
+            previous: None,
         }
     }
 
@@ -4141,6 +4203,92 @@ mod tests {
         let rendered = messages[1].content.as_text().unwrap().to_string();
         assert!(rendered.contains("workspace: "), "{rendered}");
         assert!(rendered.contains(&ws.branch), "{rendered}");
+    }
+
+    /// A local run that takes over reads the earlier transcript with the
+    /// tools of its own worktree, and none of it counts as its change.
+    #[tokio::test]
+    async fn a_local_run_that_takes_over_reads_the_earlier_transcript_in_its_worktree() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "--initial-branch=main"]);
+        std::fs::write(repo.path().join("lib.rs"), "pub fn a() {}\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@x.invalid",
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+        );
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        let root = tempfile::tempdir().unwrap();
+        let ws = rustykrab_control::workspace::Workspace::plan(
+            root.path(),
+            repo.path(),
+            &base,
+            "item-20",
+            "run-20",
+        );
+        let log = root.path().join("old.jsonl");
+        std::fs::write(
+            &log,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The parser drops the last line."}]}}"#,
+        )
+        .unwrap();
+        let prior = vec![Evidence {
+            item: "item-20".into(),
+            kind: rustykrab_control::worker::RUN_LOG.into(),
+            reference: log.display().to_string(),
+            hash: Some("old".into()),
+            verified_by: None,
+            at: Utc::now(),
+        }];
+        let provider = Recording::new(vec![
+            call(
+                "exec",
+                json!({ "command": "cat .rustykrab-previous/transcript-old.md; git status --porcelain" }),
+            ),
+            call("result_report", json!({ "summary": "Read it." })),
+        ]);
+        let (w, _) = worker(
+            provider.clone(),
+            vec![Arc::new(rustykrab_tools::ExecTool::new())],
+        );
+        let mut b = brief("item-20");
+        b.kind = WorkKind::Code;
+        b.required_tools = vec!["exec".into()];
+        b.workspace = Some(ws.clone());
+        b.prior_evidence = prior.clone();
+        w.run(b).await.unwrap();
+        assert!(!ws.path.exists(), "nothing in the worktree counts as work");
+        let requests = provider.requests();
+        let sent = requests[0].0[1].content.as_text().unwrap().to_string();
+        assert!(sent.contains("The parser drops the last line."), "{sent}");
+        assert!(!sent.contains("run_log:"), "{sent}");
+        let read = serde_json::to_string(requests[1].0.last().unwrap()).unwrap();
+        assert!(read.contains("[[1]] assistant"), "{read}");
+        assert!(!read.contains("?? "), "{read}");
+
+        // Without a worktree or a recall tool it still gets the digest.
+        let provider = Recording::new(vec![text("Done.")]);
+        let (w, _) = worker(provider.clone(), Vec::new());
+        let mut b = brief("item-21");
+        b.prior_evidence = prior;
+        w.run(b).await.unwrap();
+        let sent = provider.requests()[0].0[1]
+            .content
+            .as_text()
+            .unwrap()
+            .to_string();
+        assert!(sent.contains("The parser drops the last line."), "{sent}");
+        assert!(!sent.contains("Complete transcript:"), "{sent}");
     }
 
     /// A repository run that edits and then ends on text, never calling

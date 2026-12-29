@@ -19,6 +19,7 @@ mod peers;
 mod prompt_log;
 mod scheduled_work;
 mod task_queue;
+mod transcript_cmd;
 mod update_cmd;
 mod work_channel;
 mod work_cmd;
@@ -614,6 +615,10 @@ async fn main() -> anyhow::Result<()> {
     if args.get(1).map(String::as_str) == Some("mcp-bridge") {
         return mcp_bridge::run(&args[2..]).await;
     }
+    // Reads one session file and prints: no data directory either.
+    if args.get(1).map(String::as_str) == Some("transcript") {
+        return transcript_cmd::run(&args[2..]);
+    }
 
     // --- Data directory ---
     // RUSTYKRAB_DATA_DIR overrides the OS default so tests and the E2E
@@ -709,7 +714,7 @@ async fn main() -> anyhow::Result<()> {
     // reporting the mistake.
     if let Some(unknown) = args.get(1).filter(|a| !a.starts_with('-')) {
         eprintln!("unknown subcommand '{unknown}'");
-        eprintln!("subcommands: skill, keychain, chat, dream, pair, work, workers, worker, models, update, monitor, questions, answer, judgment, consolidate, mcp-bridge");
+        eprintln!("subcommands: skill, keychain, chat, dream, pair, work, workers, worker, models, update, monitor, questions, answer, judgment, consolidate, transcript, mcp-bridge");
         eprintln!("run with no arguments to start the daemon");
         std::process::exit(2);
     }

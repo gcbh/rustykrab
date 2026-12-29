@@ -364,6 +364,7 @@ async fn run_one(
         capability: None,
         project_context: None,
         investigation: None,
+        previous: None,
     };
 
     let tree = args.out.join("snapshots").join(format!("{label}-tree"));

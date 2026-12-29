@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Give a worker that takes over an item the earlier run's digest, full transcript and leftover code; keep the log of a run that is stopped; redact more secret shapes from what workers read; add `rustykrab transcript` to move a session between Claude Code and Codex by hand
+
 ## [6.6.36] - 2026-12-29
 
 - List skills in a fixed order; record cache use and model timings (#764)

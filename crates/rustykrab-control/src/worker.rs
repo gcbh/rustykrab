@@ -89,6 +89,12 @@ pub struct Brief {
     /// [`crate::investigate::bundle::brief_section`] into the prompt.
     #[serde(default)]
     pub investigation: Option<crate::investigate::bundle::Kit>,
+    /// What this item's earlier runs hand over (see [`crate::previous_run`]).
+    /// The adapter fills it when the run starts, from `prior_evidence`: it
+    /// names files on this machine where this adapter's agent can read them,
+    /// so it never travels with the brief.
+    #[serde(skip)]
+    pub previous: Option<crate::previous_run::PreviousRuns>,
 }
 
 /// Bounded discussion excerpt. Full comments remain in the work ledger and frozen brief.
@@ -349,6 +355,9 @@ fn claim_ran(wanted: &str, ran: &[String]) -> bool {
 /// The evidence kind for a run's session log: its ref is the path of the
 /// file [`Worker::run_log`] named, `verified_by` the worker that wrote it.
 pub const RUN_LOG: &str = "run_log";
+/// The evidence kind of a run itself, its id the `reference`, written when
+/// the item is leased.
+pub const RUN: &str = "run";
 
 /// A worker the controller can lease an item to.
 #[async_trait]

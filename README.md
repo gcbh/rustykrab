@@ -995,6 +995,26 @@ assignments and verified results. Quota failures stop that worker without an
 API fallback. Claude and Codex workers can coexist; the planner provider is
 selected separately.
 
+### Moving a session between Claude Code and Codex
+
+When a work item moves to another worker, the new run is given a digest of the
+earlier run, its full transcript and a patch of the code it left. To do the same
+by hand for one of your own sessions, name it by id or file:
+
+```sh
+rustykrab-cli transcript <session id>                        # print it as plain text
+codex "$(rustykrab-cli transcript <claude session id> --handoff /tmp/t.md)"
+claude "$(rustykrab-cli transcript <codex session id> --handoff /tmp/t.md)"
+```
+
+`--handoff` writes the full transcript to the file and prints an opening prompt
+with the digest. Neither needs the daemon. Secrets of a recognised
+shape (bearer tokens, common key prefixes, `..._TOKEN=` style pairs, PEM keys,
+URL passwords) are redacted; a secret of any other shape, and everything else in
+the session, goes to the other provider. Hidden
+reasoning cannot be moved: Claude Code does not store its text, and Codex
+encrypts it.
+
 ### Project continuity between CLI runtimes
 
 Bind work to its durable project using `artifact_refs: [{"kind":"project",

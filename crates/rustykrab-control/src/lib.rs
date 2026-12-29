@@ -22,6 +22,9 @@
 //!   run by run, and every fix item filed for it), the investigation bundle
 //!   the controller writes for a fix item's run, the daemon log cut to a
 //!   run's window, and the redaction of secrets from what a worker reads.
+//! - [`previous_run`]: what a run is given of the runs before it on its item:
+//!   any worker's session log read into one record, a digest of it for the
+//!   prompt, the full transcript, and the code an earlier run left.
 //! - [`questions`]: the question router and the standing-judgment compiler
 //!   (section 7), as pure functions.
 //! - [`progress`]: the progress ledger that calls a run stalled (section 6,
@@ -59,6 +62,7 @@ pub mod investigate;
 pub mod ladder;
 pub mod lock;
 pub mod peer;
+pub mod previous_run;
 pub mod progress;
 pub mod questions;
 pub mod registry;
