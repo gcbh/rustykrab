@@ -332,6 +332,7 @@ mod tests {
             capability: None,
             project_context: None,
             investigation: None,
+            previous: None,
         }
     }
 

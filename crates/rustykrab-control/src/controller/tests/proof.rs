@@ -1185,6 +1185,47 @@ fn recovery_requirements_share_post_activatable_tools_with_the_real_brief() {
     assert!(requirements.uses_host());
 }
 
+/// The next worker may be another provider or machine: what an earlier run
+/// typed into a command does not reach it, and what else it left does.
+#[test]
+fn a_secret_an_earlier_run_typed_into_a_command_stays_out_of_the_brief() {
+    let secret = "0f1e2d3c".repeat(4);
+    let command = format!("deploy --token {secret} --prod");
+    let item: WorkItem = serde_json::from_value(serde_json::json!({
+        "id":"fixture", "kind":"task", "title":"fixture", "objective":"fixture", "done_when":"fixture",
+        "status":{"status":"ready"}, "created_at":"2026-10-15T00:00:00Z", "updated_at":"2026-10-15T00:00:00Z"
+    })).unwrap();
+    let row = |kind: &str, reference: &str| Evidence {
+        item: item.id.clone(),
+        kind: kind.into(),
+        reference: reference.into(),
+        hash: None,
+        verified_by: None,
+        at: chrono::Utc::now(),
+    };
+    let prior = vec![
+        row("command_run", &command),
+        row("check_run", &command),
+        row("error", &format!("the check `{command}` failed")),
+        row("commit", "0f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c"),
+    ];
+    let inputs = serde_json::from_value(serde_json::json!([{
+        "item":"input", "title":"input", "status":{"status":"done"},
+        "evidence":[{"kind":"command_run", "value":command}]
+    }]))
+    .unwrap();
+    let history = super::super::load::History {
+        repair: Some(format!("the check `{command}` failed")),
+        ..Default::default()
+    };
+    let brief =
+        super::super::brief::brief_for(&item, inputs, vec![], prior.clone(), &history, item.budget);
+    let sent = serde_json::to_string(&brief).unwrap();
+    assert!(!sent.contains(&secret), "{sent}");
+    assert_eq!(sent.matches("deploy --token <redacted> --prod").count(), 5);
+    assert_eq!(brief.prior_evidence[3], prior[3]);
+}
+
 #[tokio::test]
 async fn a_native_path_refusal_is_visible_once_per_generation_without_questions_or_retries() {
     let (h, pinch, mut snap, w) = revival_fixture().await;

@@ -28,10 +28,13 @@ const TOKEN: &str = "peer-tests-token";
 /// carried.
 struct NodeModel {
     seen: Mutex<Vec<Vec<String>>>,
+    /// The messages of its latest request, as JSON.
+    read: Mutex<String>,
 }
 
 impl NodeModel {
     fn respond(&self, messages: &[Message], tools: &[ToolSchema]) -> ModelResponse {
+        *self.read.lock().unwrap() = serde_json::to_string(messages).unwrap();
         self.seen
             .lock()
             .unwrap()
@@ -121,6 +124,7 @@ async fn node() -> Node {
     let store = Store::open(&dir, vec![5u8; 32]).expect("store opens");
     let model = Arc::new(NodeModel {
         seen: Mutex::new(Vec::new()),
+        read: Mutex::new(String::new()),
     });
     let tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(Named("caldav")),
@@ -188,6 +192,7 @@ fn brief(required: &[&str]) -> Brief {
         capability: None,
         project_context: None,
         investigation: None,
+        previous: None,
     }
 }
 
@@ -287,4 +292,57 @@ async fn the_advertisement_needs_the_token() {
     let wrong = PeerWorker::new("krabby", PeerConfig::new(&node.base, "not-the-token"));
     assert!(wrong.refresh().await);
     assert!(!wrong.healthy());
+}
+
+/// A brief says where earlier runs left their logs. From another machine
+/// those are paths the sender chose, and the node must not open them.
+#[tokio::test]
+async fn a_node_does_not_read_files_a_brief_names() {
+    let node = node().await;
+    let log = std::env::temp_dir().join(format!("peer-brief-{}.jsonl", Uuid::new_v4()));
+    std::fs::write(
+        &log,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"PRIVATE FINDING"}]}}"#,
+    )
+    .unwrap();
+    let mut brief = brief(&[]);
+    let run = brief.run.clone().unwrap();
+    brief.prior_evidence = vec![rustykrab_core::work::Evidence {
+        item: "41".into(),
+        kind: rustykrab_control::worker::RUN_LOG.into(),
+        reference: log.display().to_string(),
+        hash: Some("an-earlier-run".into()),
+        verified_by: None,
+        at: chrono::Utc::now(),
+    }];
+    // As a sender that does not drop them would post it.
+    let sent = reqwest::Client::new()
+        .post(format!("{}/api/tasks", node.base))
+        .bearer_auth(TOKEN)
+        .header("Origin", &node.base)
+        .json(&serde_json::json!({
+            "message": "Check Saturday", "hop_budget": 0, "run": run,
+            "work_item_id": "41", "required_tools": [], "brief": brief,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(sent.status().is_success(), "{}", sent.status());
+    let done = std::time::Instant::now();
+    loop {
+        let task = node.store.tasks().find_by_run(&run).await.unwrap();
+        if task.is_some_and(|t| t.status == TaskStatus::Done) {
+            break;
+        }
+        assert!(
+            done.elapsed() < Duration::from_secs(30),
+            "the task did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_file(&log);
+    let text = node.model.read.lock().unwrap().clone();
+    assert!(text.contains("Check Saturday"), "{text}");
+    assert!(!text.contains("PRIVATE FINDING"), "{text}");
+    assert!(!text.contains("previous run ("), "{text}");
 }

@@ -246,6 +246,11 @@ impl PeerWorker {
     /// onward.
     fn submission(&self, mut brief: Brief, run: &str) -> TaskSubmission {
         brief.workspace = None;
+        // These name files on this machine, which the node does not have.
+        brief
+            .prior_evidence
+            .retain(|e| !rustykrab_control::previous_run::EVIDENCE.contains(&e.kind.as_str()));
+        brief.previous = None;
         brief.run = Some(run.to_string());
         TaskSubmission {
             message: render_brief(&brief),
@@ -725,6 +730,7 @@ mod tests {
             capability: None,
             project_context: None,
             investigation: None,
+            previous: None,
         }
     }
 

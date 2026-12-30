@@ -358,6 +358,27 @@ impl ClaudeCodeStandIn {
         }
         Ok(Self { dir })
     }
+
+    /// The two-agent stand-in of the takeover scenario (see
+    /// [`TAKEOVER_STAND_IN`]).
+    pub fn takeover() -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("rustykrab-takeover-stand-in-")
+            .tempdir()?;
+        let script = TAKEOVER_STAND_IN
+            .replace("{FINDING}", TAKEOVER_FINDING)
+            .replace("{OUTPUT}", TAKEOVER_OUTPUT)
+            .replace("{SECRET}", TAKEOVER_SECRET)
+            .replace("{CAPTURES}", TAKEOVER_CAPTURES);
+        let path = dir.path().join("claude");
+        std::fs::write(&path, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(Self { dir })
+    }
 }
 
 /// In an item's objective: the investigation stand-in commits a change and
@@ -477,6 +498,75 @@ case "$prompt" in
     emit "{\"summary\":\"Touched src/lib.rs\",\"artifacts\":[],\"changed_paths\":[\"src/lib.rs\"],\"commit\":\"$sha\",\"checks_run\":[],\"known_limits\":[],\"blocked\":null,\"error\":null,\"questions\":[],\"discovered\":[]}"
     ;;
 esac
+"##;
+
+/// The directory under the daemon's data directory where the
+/// [`ClaudeCodeStandIn::takeover`] stand-in leaves what its second run got.
+pub const TAKEOVER_CAPTURES: &str = "e2e-takeover";
+/// What the first run of the takeover scenario found out.
+pub const TAKEOVER_FINDING: &str = "E2E-TAKEOVER the status helper belongs in src/lib.rs";
+/// A made-up credential the first run writes into a file it leaves.
+pub const TAKEOVER_SECRET: &str = "made0up0for0the0e2e0suite0012345";
+/// What the first run's command printed: only the full transcript has it.
+pub const TAKEOVER_OUTPUT: &str = "e2e-takeover-output-line";
+
+/// A stand-in for both `claude -p` and `codex exec`, each printing its own
+/// agent's events. A run with no earlier transcript in its prompt records a
+/// finding and a command, leaves an uncommitted edit that is not ASCII and
+/// two new files, one with a secret, and stops as looping. A run that is given a transcript keeps what it was
+/// given, applies the earlier run's patch, commits and reports.
+const TAKEOVER_STAND_IN: &str = r##"#!/bin/sh
+# Stand-in written by the RustyKrab e2e harness. No model, no network.
+set -e
+prompt="$*"
+kind=claude
+out=""
+if [ "$1" = exec ]; then
+  kind=codex
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --output-last-message) out="$2"; shift ;;
+      --cd) cd "$2"; shift ;;
+    esac
+    shift
+  done
+fi
+finish() {
+  if [ "$kind" = codex ]; then
+    printf '%s' "$1" > "$out"
+  else
+    escaped=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"%s"}\n' "$escaped"
+  fi
+}
+transcript=$(printf '%s\n' "$prompt" | sed -n 's/^Complete transcript: \(.*\) \. Numbers.*/\1/p' | head -n 1)
+if [ -z "$transcript" ]; then
+  if [ "$kind" = codex ]; then
+    echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{FINDING}"}}'
+    echo '{"type":"item.completed","item":{"id":"i2","type":"command_execution","command":"cargo test status","aggregated_output":"{OUTPUT}","exit_code":101,"status":"failed"}}'
+  else
+    echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"{FINDING}"}]}}'
+    echo '{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cargo test status"}}]}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"{OUTPUT}"}]}}'
+  fi
+  echo 'pub fn status() {} // café — 状態' >> src/lib.rs
+  echo 'E2E_API_KEY={SECRET} # made up' > e2e.env
+  echo 'left untracked' > NOTES.md
+  finish '{"summary":"Stopped: going in circles.","artifacts":[],"changed_paths":[],"commit":null,"checks_run":[],"known_limits":[],"blocked":null,"error":{"class":"model","subclass":"loop","detail":"going in circles"},"questions":[],"discovered":[]}'
+  exit 0
+fi
+cap="$RUSTYKRAB_DATA_DIR/{CAPTURES}"
+mkdir -p "$cap"
+printf '%s\n' "$prompt" > "$cap/prompt.txt"
+printf '%s\n' "$kind" > "$cap/kind.txt"
+cp "$transcript" "$cap/transcript.md"
+patch=$(printf '%s\n' "$prompt" | sed -n 's/^Its changes, .* against [^:]*: \(\/.*\.patch\) (.*/\1/p' | head -n 1)
+cp "$patch" "$cap/changes.patch"
+git apply --3way "$patch"
+git add -A
+git -c user.name=e2e -c user.email=e2e@rustykrab.invalid commit -q --no-gpg-sign -m "e2e: finish the taken-over work"
+git show --stat --format=%s HEAD > "$cap/commit.txt"
+finish "{\"summary\":\"Finished the earlier run's work.\",\"artifacts\":[],\"changed_paths\":[\"NOTES.md\",\"e2e.env\",\"src/lib.rs\"],\"commit\":\"$(git rev-parse HEAD)\",\"checks_run\":[],\"known_limits\":[],\"blocked\":null,\"error\":null,\"questions\":[],\"discovered\":[]}"
 "##;
 
 const CLAUDE_CODE_STAND_IN: &str = r##"#!/bin/sh

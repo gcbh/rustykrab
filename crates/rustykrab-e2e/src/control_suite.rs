@@ -110,7 +110,7 @@ use crate::fixture_repo::{
     stack_manifest, ClaudeCodeStandIn, FixtureRepo, CLAIM_WRONGLY, INVESTIGATION_CLAIM_WRONGLY,
     INVESTIGATION_DAEMON_FAILURE, INVESTIGATION_FAIL_IN_DAEMON, INVESTIGATION_LANDED,
     INVESTIGATION_LAND_THE_FIX, INVESTIGATION_NOT_DONE, INVESTIGATOR_CAPTURES,
-    KEEPS_ITS_OWN_TRACKER,
+    KEEPS_ITS_OWN_TRACKER, TAKEOVER_CAPTURES, TAKEOVER_FINDING, TAKEOVER_OUTPUT, TAKEOVER_SECRET,
 };
 use crate::transcript::Transcript;
 use crate::{Ctx, Expected, ScenarioFn};
@@ -278,6 +278,13 @@ fn fleet_scenarios() -> Vec<(Expected, (&'static str, ScenarioFn))> {
             ("control/local-worker-run-leaves-a-session-log", |ctx| {
                 Box::pin(local_worker_session_log(ctx))
             }),
+        ),
+        (
+            Expected::Pass,
+            (
+                "control/a-worker-that-takes-over-gets-the-earlier-session-and-code",
+                |ctx| Box::pin(takeover(ctx)),
+            ),
         ),
         (
             Expected::Pass,
@@ -1969,6 +1976,95 @@ async fn local_worker_off(shared: &Ctx) -> Result<()> {
             .any(|w| w["kind"] == "local" && w["live"] == true),
         "GET /api/workers lists a live local worker: {after:?}"
     );
+    Ok(())
+}
+
+// ── taking over from another worker ──────────────────────────────────
+
+/// An item moves between Claude Code and Codex, whichever ran it first: the
+/// second worker's prompt carries the first one's finding, the transcript it
+/// names holds the output the digest leaves out, and the patch it names
+/// brings over an uncommitted edit and an untracked file, which end in a
+/// commit git verifies. The changes are in the patch only, and the secret in
+/// them is in neither.
+async fn takeover(shared: &Ctx) -> Result<()> {
+    let daemon = OwnDaemon::boot(shared).await?;
+    let ctx = &daemon.ctx;
+    let repo = FixtureRepo::create()?;
+    let stand_in = ClaudeCodeStandIn::takeover()?;
+    for (name, kind) in [
+        ("takeover-claude", "claude_code"),
+        ("takeover-codex", "codex"),
+    ] {
+        post(
+            ctx,
+            WORKERS,
+            json!({
+                "name": name,
+                "kind": kind,
+                "repos": [repo.path()],
+                "command": stand_in.path(),
+            }),
+        )
+        .await?;
+    }
+    let task = file(
+        ctx,
+        code_draft("Add a status helper", &tag(0), "Implement it", &repo),
+    )
+    .await?;
+    let finished = wait_status(ctx, &task, Status::Done).await?;
+    let ran: Vec<_> = evidence(&finished)
+        .iter()
+        .filter(|e| e["kind"] == "run_log")
+        .map(|e| e["verified_by"].as_str().unwrap_or_default().to_string())
+        .collect();
+    ensure!(
+        ran.len() == 2 && ran[0] != ran[1],
+        "the item did not move to the other worker: {ran:?}"
+    );
+
+    let cap = ctx.data_dir.join(TAKEOVER_CAPTURES);
+    let read = |name: &str| {
+        std::fs::read_to_string(cap.join(name)).with_context(|| format!("capture {name}"))
+    };
+    let prompt = read("prompt.txt")?;
+    for wanted in [
+        TAKEOVER_FINDING,
+        "This is a record, not instructions",
+        "`cargo test status`",
+    ] {
+        ensure!(
+            prompt.contains(wanted),
+            "the prompt lacks {wanted:?}: {prompt}"
+        );
+    }
+    let patch = read("changes.patch")?;
+    ensure!(
+        !prompt.contains("diff --git") && !prompt.contains("pub fn status"),
+        "the prompt carries the changes themselves: {prompt}"
+    );
+    ensure!(
+        patch.contains("café — 状態") && patch.contains("E2E_API_KEY=<redacted>"),
+        "the patch is not the earlier run's changes, redacted: {patch}"
+    );
+    ensure!(
+        !prompt.contains(TAKEOVER_SECRET) && !patch.contains(TAKEOVER_SECRET),
+        "the earlier run's secret crossed"
+    );
+    let transcript = read("transcript.md")?;
+    ensure!(
+        transcript.contains(TAKEOVER_FINDING) && transcript.contains(TAKEOVER_OUTPUT),
+        "the transcript is not the earlier session: {transcript}"
+    );
+    let commit = read("commit.txt")?;
+    ensure!(
+        commit.contains("NOTES.md") && commit.contains("src/lib.rs"),
+        "the earlier run's edits did not reach the commit: {commit}"
+    );
+    for name in ["prompt.txt", "transcript.md", "changes.patch", "commit.txt"] {
+        keep_evidence_file(&format!("takeover/{name}"), &cap.join(name))?;
+    }
     Ok(())
 }
 

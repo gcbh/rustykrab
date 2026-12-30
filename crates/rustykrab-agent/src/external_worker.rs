@@ -40,6 +40,10 @@
 //! concluded. Codex is given no flag for those directories: its sandbox
 //! reads the whole disk, and its `--add-dir` grants write access.
 //!
+//! A run that takes over from an earlier one is given that run's digest, the
+//! path of its full transcript and a patch of the code it left
+//! ([`rustykrab_control::previous_run`]).
+//!
 //! **What it returns.** The contract JSON is taken from the agent's final
 //! message ([`parse_contract`]). The adapter adds runtime command strings,
 //! including request-only formats, as `command_run` artifacts (a model-written
@@ -90,6 +94,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rustykrab_control::capability_proof::OPERATION_PROBE;
 use rustykrab_control::errors::{PolicyStop, ProviderProblem};
+use rustykrab_control::previous_run;
 use rustykrab_control::registry::WorkerSpec;
 use rustykrab_control::routing::built_tool;
 use rustykrab_control::worker::{
@@ -225,32 +230,166 @@ const SIGTERM: i32 = 15;
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Copy `pipe` into a buffer as it arrives, so what a run printed survives
-/// the run being ended. The task finishes at end of file.
+/// the run being ended, and into `live` so it survives the daemon. The task
+/// finishes at end of file.
 fn capture<R>(
     pipe: Option<R>,
+    buf: Arc<Mutex<Vec<u8>>>,
+    live: Option<Live>,
     activity: Arc<std::sync::atomic::AtomicU64>,
     last_output: tokio::sync::watch::Sender<tokio::time::Instant>,
-) -> (Arc<Mutex<Vec<u8>>>, tokio::task::JoinHandle<()>)
+) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     use tokio::io::AsyncReadExt as _;
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let task = tokio::spawn({
-        let buf = buf.clone();
-        async move {
-            let Some(mut pipe) = pipe else { return };
-            let mut chunk = [0u8; 8192];
-            while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
-                activity.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                last_output.send_replace(tokio::time::Instant::now());
-                buf.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend_from_slice(&chunk[..n]);
+    tokio::spawn(async move {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+            activity.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            last_output.send_replace(tokio::time::Instant::now());
+            if let Some(file) = &live {
+                use std::io::Write as _;
+                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                if file
+                    .as_mut()
+                    .is_some_and(|f| f.write_all(&chunk[..n]).is_err())
+                {
+                    // A full disk: the whole output is still in memory.
+                    *file = None;
+                }
+            }
+            buf.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&chunk[..n]);
+        }
+    })
+}
+
+/// What a running agent has printed so far: its stdout and its stderr.
+#[derive(Clone, Default)]
+struct Printed {
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    /// The run's session log, where stdout also goes as it comes.
+    live: Live,
+}
+
+/// A session log being written, until its run ends.
+type Live = Arc<Mutex<Option<std::fs::File>>>;
+
+/// Keeps the session log of a run while it goes on, so that a daemon that
+/// is killed leaves what the agent had printed. The log is written again,
+/// whole, when the invocation ends ([`ExternalWorker::append_log`]).
+///
+/// Also writes the session log of a run the controller stopped. Stopping drops
+/// the run's future, and the log used to be written only after the agent
+/// exited, so a stalled run left nothing for the next one to start from.
+/// Armed until the run ends on its own and writes its log itself.
+struct LogIfStopped<'a> {
+    worker: &'a ExternalWorker,
+    run: String,
+    printed: Printed,
+    armed: bool,
+    /// How long the log was before this invocation.
+    from: Option<u64>,
+}
+
+impl<'a> LogIfStopped<'a> {
+    /// Also opens the log: the controller records its path as soon as it has
+    /// stopped the run, which may be before the future is dropped.
+    fn new(worker: &'a ExternalWorker, run: &str, printed: Printed) -> Self {
+        let path = worker.log_path(run);
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let _ = std::fs::create_dir_all(worker.logs_root());
+        let mut from = None;
+        if let Ok(mut file) = options.open(&path) {
+            use std::io::Write as _;
+            from = file.metadata().ok().map(|m| m.len());
+            let marker = serde_json::json!({
+                "type": "rustykrab.invocation",
+                "invocation": "start",
+                "capture_complete": false,
+                "run": run,
+                "worker": worker.name,
+                "kind": worker.config.kind.as_str(),
+                "at": chrono::Utc::now().to_rfc3339(),
+            });
+            if from.is_some() && writeln!(file, "{marker}").is_ok() {
+                *printed.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+            }
+            worker
+                .logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(run.to_string(), path);
+        }
+        LogIfStopped {
+            worker,
+            run: run.to_string(),
+            printed,
+            armed: true,
+            from,
+        }
+    }
+
+    /// Take back what was written as it came, before the whole is.
+    fn rewind(&mut self) {
+        // A reader still draining a pipe must not write after this.
+        let live = self
+            .printed
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let (Some(from), Some(_)) = (self.from.take(), live) {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.worker.log_path(&self.run));
+            if let Err(e) = file.and_then(|f| f.set_len(from)) {
+                tracing::warn!(run = %self.run, error = %e, "session log not rewound");
             }
         }
-    });
-    (buf, task)
+    }
+
+    /// The run ended on its own. A log nothing was written to is no log.
+    fn ended(mut self) {
+        self.armed = false;
+        self.rewind();
+        let path = self.worker.log_path(&self.run);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&path);
+            self.worker
+                .logs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.run);
+        }
+    }
+}
+
+impl Drop for LogIfStopped<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.rewind();
+        let copy = |b: &Mutex<Vec<u8>>| b.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.worker.append_log(
+            &self.run,
+            "start",
+            None,
+            (&copy(&self.printed.stdout), &copy(&self.printed.stderr)),
+            false,
+        );
+    }
 }
 
 /// Send `signal` to every process in group `group`; 0 only probes. Whether
@@ -892,6 +1031,10 @@ impl ExternalWorker {
         self.config.data_dir.join(RUN_LOGS_DIR)
     }
 
+    fn log_path(&self, run: &str) -> PathBuf {
+        self.logs_root().join(format!("{}.jsonl", file_id(run)))
+    }
+
     /// Append one invocation of `run` to its session log: a marker line,
     /// then everything the agent printed (its own JSON event stream, one
     /// event per line: every message, tool call and tool result), then its
@@ -903,12 +1046,13 @@ impl ExternalWorker {
         &self,
         run: &str,
         invocation: &str,
-        output: &std::process::Output,
+        exit: Option<i32>,
+        (stdout, stderr): (&[u8], &[u8]),
         capture_complete: bool,
     ) {
         let root = self.logs_root();
-        let path = root.join(format!("{}.jsonl", file_id(run)));
-        let usage = crate::run_usage::read(self.config.kind, &output.stdout);
+        let path = self.log_path(run);
+        let usage = crate::run_usage::read(self.config.kind, stdout);
         let written = (|| -> std::io::Result<()> {
             use std::io::Write as _;
             std::fs::create_dir_all(&root)?;
@@ -930,14 +1074,14 @@ impl ExternalWorker {
                 "worker": self.name,
                 "kind": self.config.kind.as_str(),
                 "at": chrono::Utc::now().to_rfc3339(),
-                "exit": output.status.code(),
+                "exit": exit,
             });
             writeln!(file, "{marker}")?;
-            file.write_all(&output.stdout)?;
-            if output.stdout.last().is_some_and(|b| *b != b'\n') {
+            file.write_all(stdout)?;
+            if stdout.last().is_some_and(|b| *b != b'\n') {
                 file.write_all(b"\n")?;
             }
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(stderr);
             if !stderr.trim().is_empty() {
                 let line = serde_json::json!({
                     "type": "rustykrab.stderr",
@@ -955,7 +1099,7 @@ impl ExternalWorker {
                 "invocation": invocation,
                 "invocation_id": invocation_id,
                 "kind": self.config.kind.as_str(),
-                "observed": crate::native_observation::observe(self.config.kind, &output.stdout, capture_complete),
+                "observed": crate::native_observation::observe(self.config.kind, stdout, capture_complete),
                 "usage": usage,
             });
             writeln!(file, "{summary}")?;
@@ -1217,6 +1361,15 @@ impl ExternalWorker {
                         cmd.arg("--add-dir").arg(dir);
                     }
                 }
+                // The earlier runs' transcripts, all in one directory.
+                if let Some(dir) = brief
+                    .previous
+                    .as_ref()
+                    .and_then(|p| p.transcripts.first())
+                    .and_then(|(_, path)| path.parent())
+                {
+                    cmd.arg("--add-dir").arg(dir);
+                }
             }
         }
         cmd.current_dir(dir)
@@ -1315,6 +1468,7 @@ impl ExternalWorker {
         mut cmd: tokio::process::Command,
         limit: Duration,
         activity: Arc<std::sync::atomic::AtomicU64>,
+        printed: Printed,
     ) -> (
         Result<std::process::Output>,
         Option<std::process::Output>,
@@ -1341,9 +1495,25 @@ impl ExternalWorker {
             .map(|pid| self.groups.enter(pid, &token));
         let (last_output, mut output_events) =
             tokio::sync::watch::channel(tokio::time::Instant::now());
-        let (stdout, mut stdout_task) =
-            capture(child.stdout.take(), activity.clone(), last_output.clone());
-        let (stderr, mut stderr_task) = capture(child.stderr.take(), activity, last_output.clone());
+        let Printed {
+            stdout,
+            stderr,
+            live,
+        } = printed;
+        let mut stdout_task = capture(
+            child.stdout.take(),
+            stdout.clone(),
+            Some(live),
+            activity.clone(),
+            last_output.clone(),
+        );
+        let mut stderr_task = capture(
+            child.stderr.take(),
+            stderr.clone(),
+            None,
+            activity,
+            last_output.clone(),
+        );
         let mut finished = {
             let wait = child.wait();
             tokio::pin!(wait);
@@ -1619,7 +1789,7 @@ impl Worker for ExternalWorker {
             .cloned()
     }
 
-    async fn run(&self, brief: Brief) -> Result<ResultReport> {
+    async fn run(&self, mut brief: Brief) -> Result<ResultReport> {
         if let Some(runtime) = &self.max_runtime {
             runtime.verify_login(true).await?;
         }
@@ -1709,6 +1879,18 @@ impl Worker for ExternalWorker {
         } else {
             None
         };
+        // What an earlier run of this item left, read and rewritten off the
+        // controller's tick: the logs run to megabytes.
+        let handed = {
+            let (brief, dir) = (brief.clone(), context_dir.join("previous"));
+            let logs = self.logs_root();
+            tokio::task::spawn_blocking(move || {
+                previous_run::prepare(&brief, &dir, previous_run::Lookup::Files, Some(&logs))
+            })
+        };
+        brief.previous = handed
+            .await
+            .unwrap_or_else(|e| previous_run::failed(&brief, &e.to_string()));
         let mut prompt = render_executor_brief(
             &brief,
             &self.name,
@@ -1777,22 +1959,39 @@ impl Worker for ExternalWorker {
             counters.retain(|_, counter| counter.strong_count() > 0);
             counters.insert(run_id.clone(), Arc::downgrade(&activity));
         }
-        let (executed, partial, interrupted) = self.execute(cmd, limit, activity.clone()).await;
+        let printed = Printed::default();
+        let mut stopped = LogIfStopped::new(self, &run_id, printed.clone());
+        let (executed, partial, interrupted) =
+            self.execute(cmd, limit, activity.clone(), printed).await;
+        stopped.rewind();
         let outcome = match executed {
             Ok(output) => {
-                self.append_log(&run_id, "start", &output, true);
+                self.append_log(
+                    &run_id,
+                    "start",
+                    output.status.code(),
+                    (&output.stdout, &output.stderr),
+                    !interrupted,
+                );
                 self.read_output(&brief, &run_id, &output, &last)
             }
             // Ended by its operational timeout: retain usage and keep
             // the timeout as the outcome.
             Err(e) => {
                 if let Some(partial) = &partial {
-                    self.append_log(&run_id, "start", partial, false);
+                    self.append_log(
+                        &run_id,
+                        "start",
+                        partial.status.code(),
+                        (&partial.stdout, &partial.stderr),
+                        false,
+                    );
                     let _ = self.read_output(&brief, &run_id, partial, &last);
                 }
                 Err(e)
             }
         };
+        stopped.ended();
         // Shutdown ended the group: whatever the process said, the run was
         // interrupted, not failed. A report it managed to hand in stands.
         let outcome = match outcome {
@@ -2535,11 +2734,16 @@ pub fn render_executor_brief(
             .prior_evidence
             .iter()
             .filter(|e| e.kind != "run" && e.kind != "workspace" && e.kind != "project_context")
+            // Handed over below in a form the agent can use.
+            .filter(|e| brief.previous.is_none() || e.kind != rustykrab_control::worker::RUN_LOG)
             .map(|e| one_line(&format!("{}:{}", e.kind, e.reference)))
             .collect();
         if !prior.is_empty() {
             let _ = writeln!(out, "  prior_evidence: [{}]", prior.join(", "));
         }
+    }
+    if let Some(previous) = &brief.previous {
+        out.push_str(&previous.section);
     }
     match &brief.workspace {
         Some(ws) => {
@@ -2711,7 +2915,12 @@ mod tests {
             ));
             let (result, partial, interrupted) = tokio::time::timeout(
                 Duration::from_secs(8),
-                worker.execute(cmd, Duration::from_millis(500), Arc::default()),
+                worker.execute(
+                    cmd,
+                    Duration::from_millis(500),
+                    Arc::default(),
+                    Printed::default(),
+                ),
             )
             .await
             .unwrap();
@@ -2731,7 +2940,12 @@ mod tests {
         let cmd = process_fixture("echo first; sleep 0.3; echo second >&2; sleep 30");
         let started = tokio::time::Instant::now();
         let (result, partial, _) = worker
-            .execute(cmd, Duration::from_millis(600), Arc::default())
+            .execute(
+                cmd,
+                Duration::from_millis(600),
+                Arc::default(),
+                Printed::default(),
+            )
             .await;
         assert!(
             started.elapsed() >= Duration::from_millis(850),
@@ -2759,7 +2973,12 @@ mod tests {
         let cmd = process_fixture("sleep 30 & echo complete");
         let (result, partial, _) = tokio::time::timeout(
             Duration::from_secs(3),
-            worker.execute(cmd, Duration::from_secs(10), Arc::default()),
+            worker.execute(
+                cmd,
+                Duration::from_secs(10),
+                Arc::default(),
+                Printed::default(),
+            ),
         )
         .await
         .expect("a descendant holding stdout cannot outlive the completed agent");
@@ -2773,7 +2992,14 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(64);
         let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (last_output, _) = tokio::sync::watch::channel(tokio::time::Instant::now());
-        let (bytes, task) = capture(Some(reader), activity.clone(), last_output);
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let task = capture(
+            Some(reader),
+            bytes.clone(),
+            None,
+            activity.clone(),
+            last_output,
+        );
         writer.write_all(b"native event\n").await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while activity.load(std::sync::atomic::Ordering::Relaxed) == 0 {
@@ -3100,6 +3326,7 @@ else:
             capability: None,
             project_context: None,
             investigation: None,
+            previous: None,
         }
     }
 
@@ -4017,6 +4244,114 @@ wait
         assert!(!args.lines().any(|l| l == "--max-turns"), "{args}");
         assert!(!args.lines().any(|l| l == "--resume"), "{args}");
         assert!(!args.contains("rounds of"), "{args}");
+    }
+
+    /// The run a stopped or failed one is replaced by gets its work: a
+    /// digest in the prompt, and the transcript where its agent can read it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_runs_work_reaches_the_worker_that_takes_over() {
+        // Prints a finding, then hangs until the controller stops it.
+        const STALLS: &str = r#"#!/bin/sh
+echo '{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"cargo test","aggregated_output":"boom","exit_code":101,"status":"failed"}}'
+echo '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"The parser drops the last line."}}'
+sleep 60
+"#;
+        // Answers with what it was sent and what it can read there.
+        const TAKES_OVER: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$RUSTYKRAB_DATA_DIR/args"
+file=$(sed -n 's/^Complete transcript: \(.*\) \. Numbers.*/\1/p' "$RUSTYKRAB_DATA_DIR/args")
+cp "$file" "$RUSTYKRAB_DATA_DIR/read"
+echo '{"type":"result","subtype":"success","num_turns":1,"result":"{\"summary\":\"took over\"}"}'
+"#;
+        let f = Fixture::new();
+        let first = Arc::new(f.worker(WorkerKind::Codex, f.agent("codex", STALLS)));
+        let run = tokio::spawn({
+            let (worker, brief) = (first.clone(), brief(None));
+            async move { worker.run(brief).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while first.activity("run-1").unwrap_or(0) < 250 {
+            assert!(std::time::Instant::now() < deadline, "no output");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        run.abort();
+        // The controller asks for the path at once, before the drop.
+        let log = first.run_log("run-1").expect("a stopped run has a log");
+        let _ = run.await;
+
+        let second = f.worker(WorkerKind::ClaudeCode, f.agent("claude", TAKES_OVER));
+        let mut next = brief(None);
+        next.run = Some("run-2".into());
+        next.last_error = Some("model/loop: stalled".into());
+        next.prior_evidence = vec![rustykrab_core::work::Evidence {
+            item: next.item.clone(),
+            kind: rustykrab_control::worker::RUN_LOG.into(),
+            reference: log.display().to_string(),
+            hash: Some("run-1".into()),
+            verified_by: Some("worker:codex".into()),
+            at: chrono::Utc::now(),
+        }];
+        assert_eq!(second.run(next).await.unwrap().summary, "took over");
+        let args = std::fs::read_to_string(f.data.path().join("args")).unwrap();
+        for expected in [
+            "The parser drops the last line.",
+            "`cargo test`: failed 1 of 1, exit 101",
+            "It was stopped before it finished",
+        ] {
+            assert!(args.contains(expected), "no {expected:?} in\n{args}");
+        }
+        assert!(!args.contains("run_log:"), "{args}");
+        let read = std::fs::read_to_string(f.data.path().join("read")).unwrap();
+        let dir = read_dir_of(&args);
+        assert!(
+            added_dirs(&args).contains(&dir),
+            "{dir} not readable: {args}"
+        );
+        assert!(read.contains("boom"), "{read}");
+    }
+
+    /// The log holds what the agent printed while it still runs, so a daemon
+    /// that is killed leaves it, and only once when the run then ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_session_log_is_written_as_the_agent_prints() {
+        const WAITS: &str = r#"#!/bin/sh
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"a finding"}]}}'
+while [ ! -e "$RUSTYKRAB_DATA_DIR/go" ]; do sleep 0.05; done
+echo '{"type":"result","subtype":"success","result":"{\"summary\":\"done\"}"}'
+"#;
+        let f = Fixture::new();
+        let worker = Arc::new(f.worker(WorkerKind::ClaudeCode, f.agent("claude", WAITS)));
+        let log = f.data.path().join(RUN_LOGS_DIR).join("run-1.jsonl");
+        let run = tokio::spawn({
+            let worker = worker.clone();
+            async move { worker.run(brief(None)).await }
+        });
+        let started = std::time::Instant::now();
+        while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("a finding")) {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "nothing logged"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(f.data.path().join("go"), "").unwrap();
+        run.await.unwrap().unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("a finding").count(), 1, "{text}");
+        assert_eq!(text.matches("rustykrab.invocation").count(), 1, "{text}");
+        assert!(text.contains(r#""capture_complete":true"#), "{text}");
+    }
+
+    /// The directory of the transcript a prompt names.
+    fn read_dir_of(args: &str) -> String {
+        let line = args
+            .lines()
+            .find_map(|l| l.strip_prefix("Complete transcript: "))
+            .unwrap();
+        let path = Path::new(line.split(" . ").next().unwrap());
+        path.parent().unwrap().display().to_string()
     }
 
     /// Each single CLI invocation leaves a fresh diagnostic envelope, even

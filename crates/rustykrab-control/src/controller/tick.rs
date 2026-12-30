@@ -2079,11 +2079,12 @@ impl Controller {
                 continue;
             };
             let (inputs, more) = self.build_inputs(&snap, &item).await?;
-            let prior = if hist.repair.is_some() {
-                self.store.work_evidence_list(&item.id).await?
-            } else {
-                Vec::new()
-            };
+            let mut prior = self.store.work_evidence_list(&item.id).await?;
+            if hist.repair.is_none() {
+                // A plain retry is not told of the failure, but what the
+                // earlier run found and changed is still handed over.
+                prior.retain(|e| crate::previous_run::EVIDENCE.contains(&e.kind.as_str()));
+            }
             let mut brief = brief_for(&item, inputs.clone(), more, prior, &hist, budget);
             // Answers resume the item, not the conversation (section 7):
             // the next run's brief carries them as decisions.

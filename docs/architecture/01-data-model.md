@@ -647,7 +647,8 @@ claims, `work_item_evidence` carries the controller's own rows: `summary`,
 `investigate::failure_history` finds every item that hit one), `run`,
 `run_log` (the path of the run's session log, `hash` its run
 id, `verified_by` the worker that wrote it; what an investigation of a failed
-run opens; every worker type writes one now, the local worker included),
+run opens, and what the next worker on the item is given a digest and
+transcript of; every worker type writes one now, the local worker included),
 `daemon_build` (written with `run` at lease time: `<version>+<commit>` of the
 daemon that ran the run, `hash` its run id; the work tables carry no
 `rustykrab_version` column of their own, so this row is what later tells a

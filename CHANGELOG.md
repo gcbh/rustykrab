@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.38] - 2026-12-30
+
+- Hand the earlier run to the worker that takes over (#766)
+
+- Give a worker that takes over an item the earlier run's digest, full transcript and leftover code; keep the log of a run that is stopped; redact more secret shapes from what workers read; add `rustykrab transcript` to move a session between Claude Code and Codex by hand
+
 ## [6.6.37] - 2026-12-30
 
 - Update zbus and zvariant for RUSTSEC-2026-0740 and RUSTSEC-2026-0741 (#767)

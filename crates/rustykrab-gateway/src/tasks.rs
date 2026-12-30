@@ -319,6 +319,12 @@ async fn execute_structured(state: AppState, task: DelegatedTask, brief: &str) -
     brief.required_tools = task.required_tools.clone();
     brief.run = Some(task.run_id.clone().unwrap_or_else(|| task.id.clone()));
     brief.workspace = None;
+    // Where earlier runs left their logs and worktrees is read from this
+    // machine's disk, so a sender must not be the one to say where.
+    brief
+        .prior_evidence
+        .retain(|e| !rustykrab_control::previous_run::EVIDENCE.contains(&e.kind.as_str()));
+    brief.previous = None;
 
     let available = available_tool_names(&state);
     let node_allowlist = configured_allowlist();

@@ -18,7 +18,8 @@ use rustykrab_core::work::{
 use rustykrab_core::Error;
 
 use crate::graph::Snapshot;
-use crate::worker::Brief;
+use crate::investigate::redact::redact;
+use crate::worker::{Brief, COMMAND_RUN};
 use rustykrab_tools::work_backend::ToolState;
 
 use super::load::{last_error, History};
@@ -32,7 +33,7 @@ pub(super) const RESULT_REPORT: &str = "result_report";
 /// The evidence kind of a run's pointer: the id the worker keeps its
 /// transcript under, written at lease time. Unverified, so never handed on
 /// as an input.
-pub(super) const RUN: &str = "run";
+pub(super) use crate::worker::RUN;
 
 /// Refs one input may carry, each of evidence and artifacts.
 const REFS_PER_INPUT: usize = 8;
@@ -203,18 +204,37 @@ impl Controller {
     }
 }
 
+/// Evidence that quotes a command an agent ran.
+const HOLDS_COMMANDS: [&str; 3] = [COMMAND_RUN, "check_run", ERROR];
+
 /// The brief for one run (plan section 6, step 4): the item's typed fields,
 /// its inputs, and for a repair run its own evidence and last error. Tools
 /// a capability rung acquired are activated up front. Legacy execution
 /// estimates in `budget` are normalized to zero; recovery policy is preserved.
 pub(super) fn brief_for(
     item: &WorkItem,
-    inputs: Vec<InputRef>,
+    mut inputs: Vec<InputRef>,
     more_inputs: Vec<WorkItemId>,
-    prior_evidence: Vec<Evidence>,
+    mut prior_evidence: Vec<Evidence>,
     history: &History,
     budget: Budget,
 ) -> Brief {
+    // The worker may send its brief to another provider or machine, and an
+    // earlier run may have typed a secret into a command. The rows keep it:
+    // checks are compared with the commands as they were run.
+    for e in &mut prior_evidence {
+        if HOLDS_COMMANDS.contains(&e.kind.as_str()) {
+            e.reference = redact(&e.reference).text;
+        }
+    }
+    for r in inputs
+        .iter_mut()
+        .flat_map(|i| i.evidence.iter_mut().chain(&mut i.artifacts))
+    {
+        if HOLDS_COMMANDS.contains(&r.kind.as_str()) {
+            r.value = redact(&r.value).text;
+        }
+    }
     let requirements = effective_requirements(item, history);
     Brief {
         item: item.id.clone(),
@@ -232,7 +252,7 @@ pub(super) fn brief_for(
         inputs,
         more_inputs,
         prior_evidence,
-        last_error: history.repair.clone(),
+        last_error: history.repair.as_deref().map(|e| redact(e).text),
         budget: budget.without_execution_limits(),
         origin_conversation_id: item.origin_conversation_id.clone(),
         run: None,
@@ -240,6 +260,7 @@ pub(super) fn brief_for(
         capability: None,
         project_context: None,
         investigation: None,
+        previous: None,
     }
 }
 
