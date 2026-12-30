@@ -841,6 +841,42 @@ async fn the_daemons_own_source_is_found_among_its_workers_repositories_and_name
     assert!(section.contains(&built), "{section}");
 }
 
+/// A failure can quote the command that failed. The fix item's worker reads
+/// about it in its objective and its bundle, and gets neither the secret.
+#[tokio::test]
+async fn a_secret_in_a_failure_stays_out_of_the_fix_items_brief_and_bundle() {
+    const FAILED: &str = "flux gate shut: deploy --token 0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c --prod";
+    let secret = "0f1e2d3c".repeat(4);
+    let data = Data::new();
+    let agent = Agent::new("pinch", None, data.run_logs());
+    let h = Harness::on_wall_clock(data.config(None), vec![agent.clone()]);
+    agent.on("Reconcile", &[Act::Unrecognised(FAILED)]);
+    agent.on("Classify unknown failure", &[Act::Nothing("Not done.")]);
+    let ledger = h.file_one(draft("ledger", "Reconcile the ledger")).await;
+    h.drain_settled().await;
+
+    let brief = agent
+        .briefs_for("Classify unknown failure")
+        .pop()
+        .expect("the fix item ran");
+    let sent = serde_json::to_string(&brief).unwrap();
+    assert!(!sent.contains(&secret), "{sent}");
+    assert!(
+        brief.objective.contains("deploy --token <redacted> --prod"),
+        "{}",
+        brief.objective
+    );
+    let kit = brief.investigation.expect("a fix item gets a kit");
+    for file in [&kit.bundle, &kit.index] {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("deploy --token <redacted> --prod"), "{text}");
+    }
+    // The owner's own history says what happened as it happened.
+    let owners = serde_json::to_string(&history(&h, &ledger).await).unwrap();
+    assert!(owners.contains(&secret), "{owners}");
+}
+
 // ── 5b: recurrence ──────────────────────────────────────────────────────
 
 #[tokio::test]

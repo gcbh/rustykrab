@@ -76,6 +76,7 @@ mod liveness;
 mod load;
 mod merge_recovery;
 mod notice;
+mod outgoing;
 mod planning;
 mod preferences;
 mod priority;
@@ -1061,7 +1062,13 @@ impl WorkBackend for Controller {
                 ));
             }
         }
-        self.discussion_view(item, offset, limit).await
+        let view = self.discussion_view(item, offset, limit).await?;
+        // A worker reads other runs' words here; the owner reads their own
+        // ledger as it was written.
+        Ok(match principal.item {
+            Some(_) => outgoing::discussion_without_secrets(view),
+            None => view,
+        })
     }
     async fn file(
         &self,
@@ -1114,7 +1121,9 @@ impl WorkBackend for Controller {
         provenance: Provenance,
     ) -> rustykrab_core::Result<AskOutcome> {
         let _loop = self.loop_lock.lock().await;
-        self.ask_locked(&item, request, provenance).await
+        self.ask_locked(&item, request, provenance)
+            .await
+            .map(outgoing::answer_without_secrets)
     }
 
     async fn request_capability(

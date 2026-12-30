@@ -208,6 +208,58 @@ async fn a_granted_topic_is_decided_by_policy_and_the_decision_is_recorded() {
         .is_empty());
 }
 
+/// A question is a worker's words, so a command it quotes goes on to the
+/// next run without the secret in it. The owner's answer goes as given.
+#[tokio::test]
+async fn a_secret_in_a_question_stays_out_of_the_resumed_brief_and_the_answer_does_not() {
+    let secret = "0f1e2d3c".repeat(4);
+    let h = Harness::new(&["pinch"]);
+    h.script.push(
+        "Deploy the site",
+        report(asking(
+            &format!("Did `deploy --token {secret} --prod` reach the right site?"),
+            "blocking_now",
+            &[],
+        )),
+    );
+    let x = h.file_one(draft("x", "Deploy the site")).await;
+    h.drain().await;
+    let q = questions_of(&h, &x).await.remove(0);
+    assert!(q.text.contains(&secret), "the owner sees it as asked");
+    let answer = format!("No, use `deploy --token {} --prod`", "9a8b7c6d".repeat(4));
+    ControlHandle::answer(&h.ctl, &q.id, &answer, "user:master")
+        .await
+        .unwrap();
+
+    // A worker that reads the discussion through its tool, and the owner.
+    let read = |item: Option<String>| rustykrab_tools::work_backend::Principal {
+        conversation_id: None,
+        item,
+    };
+    let workers = WorkBackend::discussion(&h.ctl, &x, 0, 10, &read(Some(x.clone())))
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&workers).unwrap().contains(&secret));
+    assert_eq!(workers.questions[0].answer.as_deref(), Some(&answer[..]));
+    let owners = WorkBackend::discussion(&h.ctl, &x, 0, 10, &read(None))
+        .await
+        .unwrap();
+    assert_eq!(owners.questions[0].text, q.text);
+
+    h.drain().await;
+    let briefs = h.script.briefs_for("Deploy the site");
+    let resumed = serde_json::to_string(&briefs[1]).unwrap();
+    assert!(!resumed.contains(&secret), "{resumed}");
+    assert!(
+        briefs[1]
+            .decisions_made
+            .iter()
+            .any(|d| d.contains("deploy --token <redacted> --prod") && d.contains(&answer)),
+        "{:?}",
+        briefs[1].decisions_made
+    );
+}
+
 #[tokio::test]
 async fn a_researchable_question_files_research_and_the_item_resumes_with_its_answer() {
     let h = Harness::new(&["pinch"]);
@@ -252,6 +304,97 @@ async fn a_researchable_question_files_research_and_the_item_resumes_with_its_an
         .all(|o| !o.body.contains("pharmacy open")));
 }
 
+/// The research goes to another worker, and quotes the question.
+#[tokio::test]
+async fn a_secret_in_a_researchable_question_stays_out_of_the_research_brief() {
+    let secret = "0f1e2d3c".repeat(4);
+    let h = Harness::new(&["pinch"]);
+    h.script.push(
+        "Move the site",
+        report(asking(
+            &format!("Where does `deploy --token {secret} --prod` send the site?"),
+            "researchable",
+            &[],
+        )),
+    );
+    let x = h.file_one(draft("x", "Move the site")).await;
+    h.drain().await;
+    let research = h.of_kind(WorkKind::Research).await.remove(0);
+    assert!(research.objective.contains(&secret), "stored as asked");
+    let mut briefs = h.script.briefs().into_iter().map(|(_, b)| b);
+    let brief = briefs.find(|b| b.item == research.id).unwrap();
+    let sent = serde_json::to_string(&brief).unwrap();
+    assert!(!sent.contains("0f1e2d3c"), "{sent}");
+    let clean = "deploy --token <redacted> --prod";
+    assert!(brief.objective.contains(clean), "{}", brief.objective);
+    assert!(brief.title.contains(clean), "{}", brief.title);
+    assert!(questions_of(&h, &x).await[0].text.contains(&secret));
+}
+
+/// The title keeps 100 characters of the question.
+#[tokio::test]
+async fn a_research_title_cut_inside_a_password_keeps_none_of_it() {
+    let h = Harness::new(&["pinch"]);
+    let before = "w".repeat(75);
+    let asked = format!("{before} postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x is which database?");
+    h.script
+        .push("Move the site", report(asking(&asked, "researchable", &[])));
+    h.file_one(draft("x", "Move the site")).await;
+    h.drain().await;
+    let research = h.of_kind(WorkKind::Research).await.remove(0);
+    assert!(research.title.contains("postgres:"), "{}", research.title);
+    assert!(!research.title.contains("aB3d"), "{}", research.title);
+}
+
+/// A run's summary goes on its item as a comment of 900 characters, and a
+/// question it asked mid-run as a summary of 200.
+#[tokio::test]
+async fn a_summary_cut_inside_a_password_keeps_none_of_it() {
+    let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
+    let check = |kept: &str| {
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
+    };
+    let h = Harness::new(&["pinch"]);
+    h.script.push(
+        "Move the site",
+        report(ResultReport {
+            summary: format!("{} {url} works", "w".repeat(875)),
+            ..done("Move the site")
+        }),
+    );
+    let x = h.file_one(draft("x", "Move the site")).await;
+    h.drain().await;
+    let said = h.events(&x).await.into_iter().filter_map(|e| e.reason);
+    let said: Vec<_> = said.filter(|r| r.starts_with("Agent reported")).collect();
+    check(&said[0]);
+
+    let gate = Arc::new(Notify::new());
+    h.script.push(
+        "Plan the party",
+        Step::Wait(gate.clone(), Box::new(done("Plan the party"))),
+    );
+    let y = h.file_one(draft("y", "Plan the party")).await;
+    h.step().await;
+    let holder = Provenance {
+        conversation_id: None,
+        filed_by_item: Some(y.clone()),
+        actor: "worker:pinch".to_string(),
+    };
+    let asked = AskRequest {
+        text: format!("{} {url} is which one?", "w".repeat(175)),
+        class: Some("blocking_now".to_string()),
+        kind: QuestionKind::Decision,
+        options: vec!["test".to_string(), "live".to_string()],
+        default: None,
+    };
+    WorkBackend::ask(&h.ctl, y.clone(), asked, holder)
+        .await
+        .unwrap();
+    let state = h.ctl.state();
+    check(&state.finished[&y].outcome.as_ref().unwrap().summary);
+}
+
 // ── ask_user mid-run ───────────────────────────────────────────────────
 
 #[tokio::test]
@@ -286,6 +429,22 @@ async fn ask_user_answers_a_default_at_once_and_parks_on_a_real_decision() {
     .unwrap();
     assert_eq!(answered.answer.as_deref(), Some("the usual"));
     assert!(!answered.parked);
+    // An answer that is not the owner's comes without a secret it quotes.
+    let quoted = WorkBackend::ask(
+        &h.ctl,
+        x.clone(),
+        AskRequest {
+            text: "Same command as last time?".to_string(),
+            class: Some("defaultable".to_string()),
+            kind: QuestionKind::Decision,
+            options: vec![format!("deploy --token {}", "0f1e2d3c".repeat(4))],
+            default: None,
+        },
+        lease.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(quoted.answer.as_deref(), Some("deploy --token <redacted>"));
     // Not the lease holder: refused.
     let stranger = Provenance {
         filed_by_item: Some("someone-else".to_string()),

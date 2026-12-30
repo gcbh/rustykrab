@@ -1326,3 +1326,80 @@ async fn repeated_leases_record_the_execution_slice_and_bindings_still_resolve()
     assert_eq!(bound, &project.project.id.to_string());
     assert_eq!(own.as_ref().unwrap().item, id);
 }
+
+/// The two routes an earlier run's secret took past `brief_for`: the project
+/// history, and the run's own words. The next worker, here another provider,
+/// gets both without it, and the ledger keeps them as they were written.
+#[tokio::test]
+async fn a_secret_an_earlier_run_wrote_down_stays_out_of_the_next_workers_project_history() {
+    let secret = "0f1e2d3c".repeat(4);
+    let command = format!("deploy --token {secret} --prod");
+    let repo = Repo::new();
+    let root = tempfile::tempdir().unwrap();
+    let config = ControllerConfig {
+        worktree_root: Some(root.path().to_owned()),
+        ..Default::default()
+    };
+    let claude = Coder::new(WorkerKind::ClaudeCode, &repo);
+    let mut h = Harness::with_fleet(config.clone(), vec![claude]);
+    let project = project(&h, &repo).await;
+    let first = h
+        .file_one(code(
+            &repo,
+            WorkerKind::ClaudeCode,
+            "first",
+            Some(project.project.id),
+        ))
+        .await;
+    h.drain_settled().await;
+    assert_eq!(h.status(&first).await, Status::Done);
+    let row = |kind: &str, verified_by: Option<&str>| rustykrab_core::work::Evidence {
+        item: first.clone(),
+        kind: kind.into(),
+        reference: command.clone(),
+        hash: None,
+        verified_by: verified_by.map(Into::into),
+        // After the run's own summary: the test clock is ahead of the wall's.
+        at: h.clock.now(),
+    };
+    for evidence in [
+        row("check_run", Some(crate::worker::COMMAND_RUN)),
+        row("summary", None),
+    ] {
+        h.store().work_evidence_add(evidence).await.unwrap();
+    }
+
+    let codex = Coder::new(WorkerKind::Codex, &repo);
+    h.ctl =
+        Controller::new(h.store().clone(), vec![codex.clone()], config).with_clock(h.clock.clone());
+    let mut continuation = code(
+        &repo,
+        WorkerKind::Codex,
+        "continue",
+        Some(project.project.id),
+    );
+    continuation.inputs_from = vec![rustykrab_core::work::ItemRef::Id(first.clone())];
+    continuation.edges.push(rustykrab_core::work::DraftEdge {
+        kind: rustykrab_core::work::EdgeKind::Blocks,
+        depends_on: rustykrab_core::work::ItemRef::Id(first.clone()),
+    });
+    let next = h.file_one(continuation).await;
+    h.drain_settled().await;
+    assert_eq!(h.status(&next).await, Status::Done);
+
+    let brief = codex.received.lock().unwrap()[0].clone();
+    let sent = serde_json::to_string(&brief).unwrap();
+    assert!(!sent.contains(&secret), "{sent}");
+    let clean = "deploy --token <redacted> --prod";
+    let context = brief.project_context.as_ref().unwrap();
+    let earlier = context.work.iter().find(|w| w.item == first).unwrap();
+    assert_eq!(earlier.summary, clean);
+    assert!(earlier
+        .evidence
+        .iter()
+        .any(|r| r.kind == "check_run" && r.value == clean));
+    let input = brief.inputs.iter().find(|i| i.item == first).unwrap();
+    assert_eq!(input.summary, clean);
+    let kept = h.store().work_evidence_list(&first).await.unwrap();
+    assert_eq!(kept.iter().filter(|e| e.reference == command).count(), 2);
+}

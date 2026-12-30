@@ -668,7 +668,7 @@ impl Controller {
             .and_then(|b| b.scope.as_ref())
             .map(|s| format!("{:?}", s.path))
             .unwrap_or_else(|| "unknown".into());
-        let reason: String = failure.1.chars().take(1024).collect();
+        let reason = crate::investigate::redact::start_of(&failure.1, 1024).unwrap_or(failure.1);
         self.store.work_event_append(&WorkEvent {
             item: item.into(), kind: EventKind::Warning, actor: BY_CONTROLLER.into(),
             reason: Some(format!("Capability revival blocked at generation {generation}; executor {executor}; path {path}; {:?}: {reason}", failure.0)),
@@ -994,6 +994,29 @@ mod tests {
             gap,
             subject: subject.to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_cut_inside_a_password_keeps_none_of_it() {
+        use crate::controller::tests::{draft, Harness};
+        let h = Harness::new(&["pinch"]);
+        let id = h.file_one(draft("x", "Move the site")).await;
+        let generation = serde_json::from_value(serde_json::json!({
+            "n": 1, "cause": "capability", "source_item": id, "permission_digest": null,
+            "probes": [],
+        }))
+        .unwrap();
+        let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
+        let why = format!("{} {url} refused", "w".repeat(1_000));
+        h.ctl
+            .warn_revival_refusal(&id, &generation, (VerifierVerdict::ClaimMismatch, why))
+            .await
+            .unwrap();
+        let events = h.events(&id).await;
+        let kept = events.iter().find(|e| e.kind == EventKind::Warning);
+        let kept = kept.unwrap().reason.as_deref().unwrap();
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
     }
 
     #[test]

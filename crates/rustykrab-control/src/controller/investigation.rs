@@ -50,8 +50,8 @@ type Proof = (String, String, Option<String>);
 
 fn clip(text: &str, max: usize) -> String {
     let text = text.trim();
-    match text.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}...", &text[..cut]),
+    match crate::investigate::redact::start_of(text, max) {
+        Some(kept) => format!("{kept}..."),
         None => text.to_string(),
     }
 }
@@ -446,4 +446,19 @@ pub(super) fn release_waiters(b: &mut Batch, fix: &str) -> Vec<WorkItemId> {
         released.push(edge.item);
     }
     released
+}
+
+#[cfg(test)]
+mod cut_tests {
+    #[test]
+    fn a_conclusion_cut_inside_a_password_keeps_none_of_it() {
+        let text = format!(
+            "{} {} refused",
+            "w".repeat(575),
+            "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x"
+        );
+        let kept = super::clip(&text, 600);
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
+    }
 }

@@ -617,9 +617,10 @@ fn quote(text: &str) -> String {
     if flat.chars().count() <= QUOTE_MAX {
         return flat;
     }
-    let mut cut: String = flat.chars().take(QUOTE_MAX - 3).collect();
-    cut.push_str("...");
-    cut
+    match rustykrab_control::investigate::redact::start_of(&flat, QUOTE_MAX - 3) {
+        Some(kept) => format!("{kept}..."),
+        None => flat,
+    }
 }
 
 /// What `POST /api/pair` answers: the new device's id and token, and the
@@ -732,6 +733,14 @@ mod tests {
             investigation: None,
             previous: None,
         }
+    }
+
+    #[test]
+    fn a_quote_cut_inside_a_password_keeps_none_of_it() {
+        let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
+        let kept = quote(&format!("{} {url} refused", "w".repeat(175)));
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
     }
 
     #[test]

@@ -254,9 +254,18 @@ async fn a_report_is_taken_only_from_the_run_holding_the_lease() {
     h.tick().await;
     assert_eq!(h.status(&x).await, Status::Running);
 
+    let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
     let handed = ResultReport {
         summary: "booked through the tool".to_string(),
         ..ResultReport::default()
+    };
+    let long = ResultReport {
+        blocked: Some(rustykrab_core::work::BlockedReport {
+            reason: BlockedReason::NeedsDecision,
+            detail: format!("{} {url} refused", "w".repeat(575)),
+            needs: Vec::new(),
+        }),
+        ..handed.clone()
     };
     let stranger = Provenance {
         conversation_id: None,
@@ -283,6 +292,14 @@ async fn a_report_is_taken_only_from_the_run_holding_the_lease() {
         filed_by_item: Some(x.clone()),
         actor: "worker:pinch".to_string(),
     };
+    // A long detail is cut here, and not through a password.
+    WorkBackend::report(&h.ctl, x.clone(), long, holder.clone())
+        .await
+        .unwrap();
+    let taken = h.ctl.state().finished[&x].outcome.as_ref().unwrap().clone();
+    let detail = taken.blocked.unwrap().detail;
+    assert_eq!(detail.chars().count(), 601, "{detail}");
+    assert!(!detail.contains("aB3d"), "{detail}");
     WorkBackend::report(&h.ctl, x.clone(), handed, holder)
         .await
         .unwrap();

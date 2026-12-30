@@ -1299,9 +1299,10 @@ impl Controller {
     pub(super) async fn accept_report(
         &self,
         item: WorkItemId,
-        report: rustykrab_core::work::ResultReport,
+        mut report: rustykrab_core::work::ResultReport,
         provenance: Provenance,
     ) -> Result<(), Error> {
+        crate::investigate::redact::cut_details(&mut report);
         if provenance.filed_by_item.as_deref() != Some(item.as_str()) {
             return Err(Error::Auth(format!(
                 "a result for {item} is accepted only from the run holding its lease"

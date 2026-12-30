@@ -241,12 +241,11 @@ fn labelled(label: &str, text: &str) -> String {
     }
 }
 
-fn clip(mut s: String) -> String {
-    if let Some((at, _)) = s.char_indices().nth(DETAIL_MAX_CHARS) {
-        s.truncate(at);
-        s.push_str("...");
+fn clip(s: String) -> String {
+    match crate::investigate::redact::start_of(&s, DETAIL_MAX_CHARS) {
+        Some(kept) => format!("{kept}..."),
+        None => s,
     }
-    s
 }
 
 #[cfg(test)]
@@ -708,5 +707,16 @@ mod tests {
         let e = classify(&raw(&"x".repeat(2_000)), &ctx());
         assert_eq!(e.detail.chars().count(), DETAIL_MAX_CHARS + 3);
         assert!(e.detail.ends_with("..."));
+    }
+
+    /// Half a password in a URL has no `@` after it to be known by.
+    #[test]
+    fn a_detail_clipped_inside_a_password_keeps_none_of_it() {
+        let password = "aB3dE5fG7hJ9kL2m";
+        let url = format!("postgres://bob:{password}@db.example/x");
+        let before = "w".repeat(DETAIL_MAX_CHARS - "postgres://bob:aB3dE5fG".len() - 1);
+        let e = classify(&raw(&format!("{before} {url} refused")), &ctx());
+        assert!(e.detail.contains("postgres://bob:"), "{}", e.detail);
+        assert!(!e.detail.contains("aB3d"), "{}", e.detail);
     }
 }
