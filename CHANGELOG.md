@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.6.37] - 2026-12-30
+
+- Update zbus and zvariant for RUSTSEC-2026-0740 and RUSTSEC-2026-0741 (#767)
+
+- Update `zbus` to 5.19.2 and `zvariant` to 5.15.2, which clears RUSTSEC-2026-0740 and RUSTSEC-2026-0741 (optional `computer-use` feature, Linux only)
+
 ## [6.6.36] - 2026-12-29
 
 - List skills in a fixed order; record cache use and model timings (#764)
