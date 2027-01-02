@@ -18,7 +18,7 @@ use rustykrab_core::work::{
 use rustykrab_core::Error;
 
 use crate::graph::Snapshot;
-use crate::investigate::redact::redact;
+use crate::investigate::redact::{redact, start_of};
 use crate::worker::{Brief, COMMAND_RUN};
 use rustykrab_tools::work_backend::ToolState;
 
@@ -46,8 +46,8 @@ fn tokens(input: &InputRef) -> usize {
 pub(super) fn first_line(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let line = line.trim();
-    match line.char_indices().nth(200) {
-        Some((cut, _)) => format!("{}...", &line[..cut]),
+    match start_of(line, 200) {
+        Some(kept) => format!("{kept}..."),
         None => line.to_string(),
     }
 }
@@ -205,7 +205,7 @@ impl Controller {
 }
 
 /// Evidence that quotes a command an agent ran.
-const HOLDS_COMMANDS: [&str; 3] = [COMMAND_RUN, "check_run", ERROR];
+pub(super) const HOLDS_COMMANDS: [&str; 3] = [COMMAND_RUN, "check_run", ERROR];
 
 /// The brief for one run (plan section 6, step 4): the item's typed fields,
 /// its inputs, and for a repair run its own evidence and last error. Tools
@@ -221,7 +221,8 @@ pub(super) fn brief_for(
 ) -> Brief {
     // The worker may send its brief to another provider or machine, and an
     // earlier run may have typed a secret into a command. The rows keep it:
-    // checks are compared with the commands as they were run.
+    // checks are compared with the commands as they were run. The rest of
+    // what earlier runs wrote is cleaned as the run starts (`outgoing.rs`).
     for e in &mut prior_evidence {
         if HOLDS_COMMANDS.contains(&e.kind.as_str()) {
             e.reference = redact(&e.reference).text;
@@ -277,4 +278,19 @@ pub(super) fn effective_requirements(
         }
     }
     requirements
+}
+
+#[cfg(test)]
+mod cut_tests {
+    #[test]
+    fn a_summary_line_cut_inside_a_password_keeps_none_of_it() {
+        let text = format!(
+            "{} {} refused",
+            "w".repeat(175),
+            "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x"
+        );
+        let kept = super::first_line(&text);
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
+    }
 }

@@ -84,24 +84,19 @@ pub fn worker_run_end_summary(tool_name: &str, output: &Value) -> Option<String>
 
 pub const SUMMARY_MAX: usize = 1_500;
 pub const FULL_REPORT_MAX: usize = 32_000;
-const DETAIL_MAX: usize = 600;
 
-/// A `blocked` or `error` detail, cut to [`DETAIL_MAX`] rather than refused.
-/// Refused, qwen3.8 resent the same 794-1,233-character detail until its
-/// iteration cap in 3 of 4 runs of a blocked task (reminder eval,
-/// 2026-10-14): a model cannot count characters, and the cut loses only
-/// the tail of a note the run log keeps whole.
+/// A `blocked` or `error` detail, at any length: whoever takes the report
+/// cuts it (`redact::cut_details` in `rustykrab-control`), because a cut
+/// must not leave half a secret. Refused for its length, qwen3.8 resent the
+/// same 794-1,233-character detail until its iteration cap in 3 of 4 runs
+/// of a blocked task (reminder eval, 2026-10-14).
 fn take_detail(
     obj: &serde_json::Map<String, Value>,
     at: &str,
     required: bool,
     out: &mut Vec<Problem>,
 ) -> String {
-    let detail = take_text(obj, "detail", at, usize::MAX, required, out);
-    match detail.char_indices().nth(DETAIL_MAX) {
-        Some((cut, _)) => format!("{}…", &detail[..cut]),
-        None => detail,
-    }
+    take_text(obj, "detail", at, usize::MAX, required, out)
 }
 const ARTIFACTS_MAX: usize = 20;
 
@@ -1018,7 +1013,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_long_blocked_detail_is_cut_not_refused() {
+    async fn a_long_blocked_detail_is_not_refused() {
         let stub = Arc::new(StubWorkBackend::new());
         let detail = "The passphrase file vault/passphrase.txt does not exist. ".repeat(20);
         WORK_RUN_CONTEXT
@@ -1032,12 +1027,7 @@ mod tests {
             .await
             .unwrap();
         let blocked = reports(&stub).pop().unwrap().1.blocked.unwrap();
-        assert_eq!(
-            blocked.detail.chars().count(),
-            DETAIL_MAX + 1,
-            "cut, with a marker"
-        );
-        assert!(blocked.detail.ends_with('…'));
+        assert_eq!(blocked.detail, detail.trim());
     }
 
     #[tokio::test]

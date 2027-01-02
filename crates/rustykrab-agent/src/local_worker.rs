@@ -1631,10 +1631,8 @@ fn report_from_text(text: &str, full_report: bool) -> ResultReport {
         rustykrab_tools::REPORT_SUMMARY_MAX
     };
     let text = text.trim();
-    let summary = match text.char_indices().nth(max) {
-        Some((cut, _)) => text[..cut].to_string(),
-        None => text.to_string(),
-    };
+    let summary = rustykrab_control::investigate::redact::start_of(text, max)
+        .unwrap_or_else(|| text.to_string());
     ResultReport {
         summary,
         ..ResultReport::default()
@@ -2361,6 +2359,7 @@ impl WorkBackend for RecordingBackend {
             }
         }
         let mut report = report;
+        rustykrab_control::investigate::redact::cut_details(&mut report);
         report
             .artifacts
             .retain(|artifact| artifact.kind != COMMAND_RUN && artifact.kind != OPERATION_PROBE);
@@ -4472,6 +4471,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_detail_is_cut_and_keeps_no_part_of_a_password_at_the_cut() {
+        let backend = Arc::new(StubWorkBackend::new());
+        let recorder = RecordingBackend::new(backend.clone());
+        // 578 and a space, so the cut falls inside the password.
+        let detail = format!(
+            "{} postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x refused",
+            "w".repeat(578)
+        );
+        let report = serde_json::from_value(json!({
+            "summary": "stuck",
+            "blocked": { "reason": "needs_decision", "detail": detail, "needs": [] },
+            "error": { "class": "model", "subclass": "timeout", "detail": detail, "fingerprint": "" },
+        }))
+        .unwrap();
+        recorder
+            .report("fixture".into(), report, Provenance::default())
+            .await
+            .unwrap();
+        let kept = recorder.take().remove(0);
+        for detail in [kept.blocked.unwrap().detail, kept.error.unwrap().detail] {
+            assert_eq!(detail.chars().count(), 601, "cut, with a marker: {detail}");
+            assert!(detail.contains("postgres://bob:"), "{detail}");
+            assert!(!detail.contains("aB3d"), "{detail}");
+        }
+    }
+
+    #[tokio::test]
     async fn host_exec_commands_replace_forged_artifacts_before_report_forwarding() {
         let backend = Arc::new(StubWorkBackend::new());
         let recorder = Arc::new(RecordingBackend::new(backend.clone()));
@@ -4845,6 +4871,15 @@ mod tests {
         let report = w.run(brief("item-31")).await.unwrap();
         assert_eq!(report.summary, "Plan B");
         assert_eq!(report.checks_run, vec!["pytest".to_string()]);
+    }
+
+    #[test]
+    fn a_text_only_report_cut_inside_a_password_keeps_none_of_it() {
+        let before = "w".repeat(rustykrab_tools::REPORT_SUMMARY_MAX - 25);
+        let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
+        let kept = report_from_text(&format!("{before} {url} works"), false).summary;
+        assert!(kept.contains("postgres://bob:"), "{kept}");
+        assert!(!kept.contains("aB3d"), "{kept}");
     }
 
     #[test]

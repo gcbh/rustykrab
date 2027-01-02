@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Redact secrets that earlier runs wrote in commands, summaries, comments, questions and errors from what the next worker is given of them: the project history, its inputs, router-filed research, a fix item and its bundle, and the discussion and `ask_user` tools. Where a long text is cut inside a secret, keep the redacted text
+
 ## [6.6.38] - 2026-12-30
 
 - Hand the earlier run to the worker that takes over (#766)

@@ -36,6 +36,74 @@
 //! [`redact_file`] does the same for lines of a file that must stay usable:
 //! in source code it leaves bare words, which are types and variables.
 
+use serde_json::Value;
+
+/// How much text past a cut is read, in bytes: more than any secret spans.
+const PAST_CUT: usize = 64 * 1024;
+
+/// The first `max` characters of a longer `text`; `None` when all of it
+/// fits.
+///
+/// For text that is redacted later. A cut can go through a secret and leave
+/// a part that no longer says what it is. Then this is the start of the
+/// redacted text instead; anywhere else it is the text as written. With a
+/// private key in the text it is always the redacted text: a line of a key is
+/// known only while it stands alone, and callers put words around what is
+/// kept.
+pub fn start_of(text: &str, max: usize) -> Option<String> {
+    let (cut, _) = text.char_indices().nth(max)?;
+    let mut end = text.len().min(cut + PAST_CUT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let (kept, clean) = (&text[..cut], redact(&text[..end]).text);
+    let same = clean.starts_with(&redact(kept).text) && key_marks(&text[..end]).is_empty();
+    Some(if same {
+        kept.to_string()
+    } else {
+        clean.chars().take(max).collect()
+    })
+}
+
+/// The last `max` characters of a longer `text`, by the rule of
+/// [`start_of`]: a cut can also leave a value without the name before it
+/// that says it is a secret.
+pub fn end_of(text: &str, max: usize) -> Option<String> {
+    let skip = text.chars().count().checked_sub(max).filter(|n| *n > 0)?;
+    let (cut, _) = text.char_indices().nth(skip)?;
+    let mut from = cut.saturating_sub(PAST_CUT);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let (kept, clean) = (&text[cut..], redact(&text[from..]).text);
+    let same = clean.ends_with(&redact(kept).text) && key_marks(&text[from..]).is_empty();
+    Some(if same {
+        kept.to_string()
+    } else {
+        let skip = clean.chars().count().saturating_sub(max);
+        clean.chars().skip(skip).collect()
+    })
+}
+
+/// Longest `blocked` or `error` detail a worker's report keeps.
+pub const DETAIL_MAX: usize = 600;
+
+/// Cut the details of a report to [`DETAIL_MAX`], with a marker. Cut rather
+/// than refused: a model cannot count characters, and the run log keeps the
+/// whole of it.
+pub fn cut_details(report: &mut rustykrab_core::work::ResultReport) {
+    let blocked = report.blocked.as_mut().map(|b| &mut b.detail);
+    let error = report.error.as_mut().map(|e| &mut e.detail);
+    for detail in blocked.into_iter().chain(error) {
+        // One over is a detail that was cut before.
+        if detail.chars().count() > DETAIL_MAX + 1 {
+            if let Some(kept) = start_of(detail, DETAIL_MAX) {
+                *detail = format!("{kept}…");
+            }
+        }
+    }
+}
+
 /// What replaces a secret.
 pub const REDACTED: &str = "<redacted>";
 
@@ -48,34 +116,86 @@ pub struct Redacted {
 
 /// `text` with every recognised secret replaced by [`REDACTED`].
 pub fn redact(text: &str) -> Redacted {
+    // The key passes come last: one that takes a stretch of another secret
+    // leaves a rest nothing knows.
+    let mut clean = run_passes(text, &SHAPES);
+    clean.count += take_own_secrets(&mut clean.text);
+    let keys = run_passes(&clean.text, &[key_runs, |text| key_blocks(text, true)]);
+    Redacted {
+        count: clean.count + keys.count,
+        text: keys.text,
+    }
+}
+
+type Pass = fn(&str) -> (String, usize);
+
+/// Every pass but the ones for private keys.
+const SHAPES: [Pass; 11] = [
+    bot_tokens,
+    auth_schemes,
+    prefixed_keys,
+    named_values,
+    suffixed_values,
+    written_values,
+    bare_values,
+    login_flags,
+    told_values,
+    web_tokens,
+    url_passwords,
+];
+
+fn run_passes(text: &str, passes: &[Pass]) -> Redacted {
     let mut count = 0;
-    let mut out = text.to_string();
-    for pass in [
-        bot_tokens,
-        auth_schemes,
-        prefixed_keys,
-        named_values,
-        suffixed_values,
-        written_values,
-        bare_values,
-        login_flags,
-        told_values,
-        private_keys,
-        web_tokens,
-        url_passwords,
-    ] {
-        let (next, n) = pass(&out);
-        out = next;
+    let mut text = text.to_string();
+    for pass in passes {
+        let (next, n) = pass(&text);
+        text = next;
         count += n;
     }
+    Redacted { text, count }
+}
+
+fn take_own_secrets(text: &mut String) -> usize {
+    let mut count = 0;
     for value in own_secrets() {
-        let n = out.matches(value.as_str()).count();
+        let n = text.matches(value.as_str()).count();
         if n > 0 {
-            out = out.replace(value.as_str(), REDACTED);
+            *text = text.replace(value.as_str(), REDACTED);
             count += n;
         }
     }
-    Redacted { text: out, count }
+    count
+}
+
+/// [`redact`] without [`key_runs`], which is not for files.
+fn redact_settings(text: &str) -> Redacted {
+    let mut clean = run_passes(text, &SHAPES[..9]);
+    let rest = run_passes(&clean.text, &[private_keys, web_tokens, url_passwords]);
+    clean.count += rest.count;
+    clean.text = rest.text;
+    clean.count += take_own_secrets(&mut clean.text);
+    clean
+}
+
+/// [`redact`] on every string in `value`, in place. A field whose name says
+/// its value is a secret loses it whatever it looks like.
+pub fn redact_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = redact(text).text,
+        Value::Array(all) => all.iter_mut().for_each(redact_value),
+        Value::Object(all) => {
+            for (name, v) in all.iter_mut() {
+                redact_value(v);
+                // `{"password": "..."}`, where only the name tells.
+                if let Some(text) = v.as_str().filter(|t| t.len() <= 500) {
+                    if redact(&format!("{name}: {}", Value::from(text))).count > 0 {
+                        *v = REDACTED.into();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The secrets in lines of the file `name`, for a copy that must stay usable
@@ -87,7 +207,7 @@ pub fn redact(text: &str) -> Redacted {
 pub fn redact_file(name: &str, text: &str) -> Redacted {
     if !is_code(name) {
         let (whole, n) = settings_lines(text);
-        let mut clean = redact(&whole);
+        let mut clean = redact_settings(&whole);
         clean.count += n;
         return clean;
     }
@@ -1270,6 +1390,11 @@ fn named_values(text: &str) -> (String, usize) {
 /// Pass 6: the body of a PEM or PGP private key, line for line, also when code puts
 /// it together from strings.
 fn private_keys(text: &str) -> (String, usize) {
+    key_blocks(text, false)
+}
+
+/// `taken`: parts of these lines can be [`REDACTED`] already, by `key_runs`.
+fn key_blocks(text: &str, taken: bool) -> (String, usize) {
     // Where the first mark in `text` ends, a PGP block's included.
     let mark = |text: &str| {
         let ends =
@@ -1312,7 +1437,7 @@ fn private_keys(text: &str) -> (String, usize) {
         let end = body[start..].find("-----END ").map(|n| start + n);
         count += usize::from(opens.is_some());
         let part = &body[start..end.unwrap_or(body.len())];
-        let (key, cut_short) = key_in(part);
+        let (key, cut_short) = key_in(part, taken);
         out.push_str(&body[..start]);
         match key {
             Some((from, to)) => {
@@ -1328,11 +1453,144 @@ fn private_keys(text: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Where the marks around a private key end in `text`, also those that lost
+/// their first letters.
+fn key_marks(text: &str) -> Vec<usize> {
+    let ends = ["KEY-----", "KEY BLOCK-----"];
+    let all = ends.into_iter().flat_map(|end| text.match_indices(end));
+    all.filter(|(at, _)| !text[..*at].ends_with("PUBLIC "))
+        .map(|(at, end)| at + end.len())
+        .collect()
+}
+
+/// Before the next pass: the lines of a key near one of its marks, also when they do not stand alone. Another program can have shortened the key,
+/// and a caller can have put words on its lines. Not for files, where the next
+/// worker needs what looks like a key and is none.
+fn key_runs(text: &str) -> (String, usize) {
+    /// More than the longest key in use, in bytes.
+    const NEAR: usize = 8 * 1024;
+    /// Shorter than a full line of any key.
+    const LINE: usize = 40;
+    let mut marks = key_marks(text);
+    if marks.is_empty() {
+        return (text.to_string(), 0);
+    }
+    marks.sort_unstable();
+    let near = |at: usize| {
+        let next = marks.partition_point(|mark| *mark < at);
+        let around = marks[next.saturating_sub(1)..].iter().take(2);
+        around.into_iter().any(|mark| mark.abs_diff(at) <= NEAR)
+    };
+    let bytes = text.as_bytes();
+    let base64 = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/');
+    // Every run of key characters, and whether it is a line of a key.
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut from = i;
+        while i < bytes.len() && base64(bytes[i]) {
+            i += 1;
+        }
+        // The `n` of an escaped line break is not part of the run.
+        if from < i && text[..from].ends_with('\\') && matches!(bytes[from], b'n' | b'r') {
+            from += 1;
+        }
+        if from < i {
+            // Padding, not the `=` of `NAME=value`.
+            let pad = bytes[i..].iter().take_while(|c| **c == b'=').count();
+            if !bytes.get(i + pad).is_some_and(u8::is_ascii_alphanumeric) {
+                i += pad;
+            }
+            let run = &text[from..i];
+            let has = |kind: fn(&u8) -> bool| run.bytes().any(|c| kind(&c));
+            let line = run.len() >= LINE
+                && has(u8::is_ascii_uppercase)
+                && has(u8::is_ascii_lowercase)
+                && has(u8::is_ascii_digit)
+                && near(from)
+                && !is_public(text, from);
+            runs.push((from, i, line));
+        }
+        i += 1;
+    }
+    // The short first or last line of a key, next to a line of it.
+    let part = |(from, to, _): (usize, usize, bool)| {
+        let run = &bytes[from..to];
+        (4..LINE).contains(&run.len())
+            // Not a name: `PORT=`, `sha512-`. A mark may follow, though.
+            && (!text[to..].starts_with(['=', '-', '_', ':', '@'])
+                || text[to..].starts_with("-----"))
+            && run.iter().any(u8::is_ascii_alphabetic)
+            && (run.iter().any(|c| !c.is_ascii_alphabetic())
+                || run[1..].iter().any(u8::is_ascii_uppercase))
+    };
+    let joined = |a: (usize, usize, bool), b: (usize, usize, bool)| {
+        let between = text[a.1..b.0].replace("\\n", "").replace("\\r", "");
+        between
+            .chars()
+            .all(|c| c.is_whitespace() || "\\\"'`+".contains(c))
+    };
+    for i in 1..runs.len() {
+        if runs[i - 1].2 && !runs[i].2 {
+            runs[i].2 = part(runs[i]) && joined(runs[i - 1], runs[i]);
+        }
+    }
+    for i in (1..runs.len()).rev() {
+        if runs[i].2 && !runs[i - 1].2 {
+            runs[i - 1].2 = part(runs[i - 1]) && joined(runs[i - 1], runs[i]);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut count, mut copied) = (0, 0);
+    for (from, to, _) in runs.into_iter().filter(|run| run.2) {
+        out.push_str(&text[copied..from]);
+        out.push_str(REDACTED);
+        count += 1;
+        copied = to;
+    }
+    out.push_str(&text[copied..]);
+    (out, count)
+}
+
+/// Whether the long run at `at` is one anybody may read: a checksum, an SSH
+/// public key, or a line of a certificate or a PEM public key.
+fn is_public(text: &str, at: usize) -> bool {
+    let mut from = at.saturating_sub(8 * 1024);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let before = &text[from..at];
+    let word = before
+        .rsplit(|c: char| c.is_whitespace() || "\"'`,=(".contains(c))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let checksum = ["sha256", "sha384", "sha512"];
+    if checksum.iter().any(|name| word.starts_with(name)) {
+        return true;
+    }
+    if text[at..].starts_with("AAAA") {
+        let kind = before.split_whitespace().next_back().unwrap_or("");
+        return ["ssh-", "ecdsa-", "sk-"].iter().any(|k| kind.contains(k));
+    }
+    // Its block has to close: after one cut short, a key can follow.
+    let label = |mark: &str, at: usize| {
+        let name = text[at..].strip_prefix(mark)?.split("-----").next()?;
+        (name.ends_with("CERTIFICATE") || name.ends_with("PUBLIC KEY")).then_some(name)
+    };
+    let opened = before.rfind("-----BEGIN ").map(|n| from + n);
+    let next = text[at..].find("-----").map(|n| at + n);
+    let (Some(opened), Some(next)) = (opened, next) else {
+        return false;
+    };
+    label("-----BEGIN ", opened).is_some_and(|name| label("-----END ", next) == Some(name))
+}
+
 /// Where the key material is in `part` of a line inside a key, without the
 /// quotes, line breaks and operators around it; and whether the line shows
 /// that the key was cut short.
-fn key_in(part: &str) -> (Option<(usize, usize)>, bool) {
-    let around = |c: char| c.is_whitespace() || "\"'`+,;()[]\\.".contains(c);
+fn key_in(part: &str, taken: bool) -> (Option<(usize, usize)>, bool) {
+    let around = |c: char| c.is_whitespace() || "\"'`+,;()[]\\.…".contains(c);
     let mut from = part.len() - part.trim_start_matches(around).len();
     // An escaped break in front: `\nMIIE...`.
     while part[..from].ends_with('\\') && part[from..].starts_with(['n', 'r']) {
@@ -1349,7 +1607,11 @@ fn key_in(part: &str) -> (Option<(usize, usize)>, bool) {
         return (None, false);
     }
     // Breaks escaped inside a key written on one line.
-    if core.bytes().all(|c| credential_char(c) || c == b'\\') {
+    let rest = match taken {
+        true => core.replace(REDACTED, ""),
+        false => core.to_string(),
+    };
+    if rest.bytes().all(|c| credential_char(c) || c == b'\\') {
         return (Some((from, to)), false);
     }
     // `Proc-Type: 4,ENCRYPTED` belongs to a key; other text does not.
@@ -1512,6 +1774,221 @@ fn suffixed_values(text: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wherever a cut falls in or around a secret, no part of its value is
+    /// left once the text is redacted.
+    #[test]
+    fn a_cut_through_a_secret_leaves_none_of_it() {
+        const MAX: usize = 160;
+        let value = "aB3dE5fG7hJ9kL2m".repeat(2);
+        let parts: Vec<&str> = (0..=value.len() - 4).map(|i| &value[i..i + 4]).collect();
+        let gone = |text: String| {
+            for text in [
+                text.clone(),
+                format!("exit 3: {text}"),
+                text.split_whitespace().collect::<Vec<_>>().join(" "),
+                format!("Every rung is spent (3): {text}. How should it go on?"),
+                format!("{}...", start_of(&text, MAX / 2).unwrap_or(text)),
+            ] {
+                let left = redact(&text).text;
+                assert!(!parts.iter().any(|p| left.contains(p)), "{text}\n{left}");
+            }
+        };
+        for secret in [
+            format!("used ghp_{value} now"),
+            format!("open postgres://bob:{value}@db.example/x now"),
+            format!("deploy --token {value} --prod"),
+            format!("{{\"password\": \"{value}\", \"n\": 1}}"),
+            format!("Authorization: Bearer {value} sent"),
+            format!("API_TOKEN={value} make"),
+            format!("GET /x?access_token={value}&n=1"),
+            format!("-----BEGIN PRIVATE KEY-----\n{value}\n{value}\n-----END PRIVATE KEY-----"),
+            format!("\n-----BEGIN PRIVATE KEY-----\n{value}{value}\n-----END PRIVATE KEY-----\n"),
+            format!(
+                "\"-----BEGIN PRIVATE KEY-----\\n{value}\\n{value}\\n-----END PRIVATE KEY-----\""
+            ),
+        ] {
+            for at in 0..=secret.len() {
+                for fill in ["w ", "語"] {
+                    let fill = |n: usize| fill.repeat(n).chars().take(n).collect::<String>();
+                    let text = format!("{} {secret} {}", fill(MAX - at), fill(MAX));
+                    let kept = start_of(&text, MAX).unwrap();
+                    gone(format!("{kept}..."));
+                    gone(format!("{kept}…"));
+                    gone(kept);
+                    let text = format!("{} {secret} {}", fill(MAX), fill(MAX - at));
+                    gone(format!("...{}", end_of(&text, MAX).unwrap()));
+                }
+            }
+        }
+        // The start of a long key is out of the kept part.
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----",
+            format!("{value}\n").repeat(40)
+        );
+        gone(end_of(&key, MAX).unwrap());
+    }
+
+    /// A key another program shortened, in the words callers put around it.
+    #[test]
+    fn a_key_with_a_mark_missing_goes_whatever_shares_its_line() {
+        let line = "aB3dE5fG7hJ9kL2m".repeat(4);
+        let last = "Zq8vLw3nRt6yXc5=";
+        let (begin, end) = (
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----END RSA PRIVATE KEY-----",
+        );
+        for key in [
+            format!("{begin}\n{line}"),
+            format!("{begin}\n{line}\n{line}\n{last}"),
+            format!("{begin}\\n{line}\\n{last}"),
+            format!("{begin}\nProc-Type: 4,ENCRYPTED\n\n{line}\n{last}"),
+            format!("{begin}\\nProc-Type: 4,ENCRYPTED\\n\\n{line}\\n{last}\\n{end}"),
+            format!("{line}\n{end}"),
+            format!("{last}\n{line}\n{line}\n{end}"),
+            format!("{line}\\n{last}\\n{end}"),
+            format!("PRIVATE KEY-----\n{line}\n{last}"),
+            format!("{begin}\\\\n{line}\\\\n{last}"),
+            format!("-----BEGIN CERTIFICATE-----\n{line}\n{line}\n{last}\n{end}"),
+            format!("-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n{line}\n{end}"),
+        ] {
+            for text in [
+                key.clone(),
+                format!("exit 3: {key}"),
+                format!("Every rung is spent (3): {key}…. How should it go on?"),
+                format!("x: {} refused", key.replace('\n', " ")),
+            ] {
+                let left = redact(&text).text;
+                assert!(!left.contains("aB3d") && !left.contains("Zq8v"), "{left}");
+                assert_eq!(redact(&left).text, left);
+                // A mangled certificate on one line takes the line's rest.
+                if key.contains("CERTIFICATE") {
+                    continue;
+                }
+                for word in ["exit 3", "How should it go on?", "refused"] {
+                    assert_eq!(text.contains(word), left.contains(word), "{left}");
+                }
+            }
+        }
+        // What is no key stays, right beside one.
+        let key = format!("{begin}\n{line}\n{last}\n{end}");
+        let open = "0Pq1Rs2Tu3Vw".repeat(5);
+        for public in [
+            format!("-----BEGIN CERTIFICATE-----\n{open}\n{open}\n-----END CERTIFICATE-----"),
+            format!("-----BEGIN PUBLIC KEY-----\n{open}\n-----END PUBLIC KEY-----"),
+            format!("integrity: sha512-{open}=="),
+            format!("ssh-ed25519 AAAA{open} me@host"),
+            "PORT=8080\nHOST=web1".to_string(),
+            "[\"a\", 12345, true]".to_string(),
+        ] {
+            for text in [format!("{key}\n{public}"), format!("{public}\n{key}")] {
+                let left = redact(&text).text;
+                assert!(left.contains(&public), "{left}");
+                assert!(!left.contains("aB3d") && !left.contains("Zq8v"), "{left}");
+            }
+        }
+        // Also before a key that lost its opening mark.
+        for public in [
+            format!("sha512-{open}=="),
+            format!("ssh-ed25519 AAAA{open}"),
+        ] {
+            let left = redact(&format!("{public}\n{line}\n{end}")).text;
+            assert!(left.contains(&public) && !left.contains("aB3d"), "{left}");
+        }
+        // After a key cut short, where a short last line would be.
+        let left = redact(&format!("{begin}\n{line}\nsha512-{open}== listed")).text;
+        assert!(left.contains(&format!("sha512-{open}==")), "{left}");
+        // A last line that looks like a word, inside a key.
+        let left = redact(&format!("{begin}\n{line}\nabcdefgh\n{end}")).text;
+        assert!(!left.contains("abcdefgh"), "{left}");
+        let left = redact(&format!("API_TOKEN={open}\nPORT=8080\nHOST=web1\n{key}")).text;
+        assert!(left.contains("\nPORT=8080\nHOST=web1\n"), "{left}");
+        for text in [
+            format!("-----BEGIN PUBLIC KEY-----\n{line}\n-----END PUBLIC KEY-----"),
+            format!("integrity sha512-{line}"),
+            format!("{begin} {} {line}", "w ".repeat(5_000)),
+        ] {
+            assert!(redact(&text).text.contains(&line), "{text}");
+        }
+    }
+
+    /// A key pass must not take a stretch out of another secret.
+    #[test]
+    fn a_secret_beside_a_private_key_goes_whole() {
+        let run = "aB3dE5fG7hJ9kL2m".repeat(3);
+        for value in [
+            format!("Qx7Zq8v_{run}-Zq8vRt6y"),
+            format!("Zq8v-{run}_Zq8v-{run}"),
+            format!("Zq8vRt6y.{run}_Zq8v"),
+        ] {
+            for secret in [
+                format!("deploy --token {value} --prod"),
+                format!("Authorization: Bearer {value}"),
+                format!("open postgres://bob:{value}@db.example/x"),
+                format!("{{\"password\": \"{value}\"}}"),
+                format!("password: {value}"),
+                format!("API_TOKEN={value} make"),
+                format!("curl -u bob:{value} https://host.example"),
+                format!("GET /x?access_token={value}&n=1"),
+                format!("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.{run}_Zq8v-{run}"),
+            ] {
+                let alone = redact(&secret).text;
+                for text in [
+                    format!("{secret}\nnot a -----BEGIN PRIVATE KEY----- here"),
+                    format!("a -----BEGIN PRIVATE KEY----- here\\n{secret}"),
+                    format!(
+                        "-----BEGIN PRIVATE KEY-----\n{run}\n-----END PRIVATE KEY-----\n{secret}"
+                    ),
+                ] {
+                    let left = redact(&text).text;
+                    assert!(left.contains(&alone), "{alone}\n{left}");
+                }
+            }
+        }
+    }
+
+    /// The next worker applies these as patches.
+    #[test]
+    fn a_file_keeps_what_only_looks_like_a_key() {
+        let run = "aB3dE5fG7hJ9kL2m".repeat(4);
+        let key = "-----BEGIN PRIVATE KEY-----\nshort1\n-----END PRIVATE KEY-----";
+        for name in ["a.yaml", "a.txt", "a.json", "a.env", "a.rs"] {
+            let text = format!("{key}\ncert: sum-{run}\nPORT=8080\n");
+            let left = redact_file(name, &text).text;
+            assert!(left.contains(&run) && left.contains("PORT=8080"), "{left}");
+        }
+    }
+
+    #[test]
+    fn a_cut_that_meets_no_secret_keeps_the_text_as_written() {
+        assert_eq!(start_of("short", 5), None);
+        assert_eq!(end_of("short", 5), None);
+        assert_eq!(start_of("one two", 5).unwrap(), "one t");
+        assert_eq!(end_of("one two", 5).unwrap(), "e two");
+        assert_eq!(start_of("日曜日は何時に開く", 4).unwrap(), "日曜日は");
+        assert_eq!(end_of("日曜日は何時に開く", 4).unwrap(), "時に開く");
+        // A whole secret inside the cut stays, for the later redaction.
+        let text = format!("--token {} {}", "0f1e2d3c".repeat(4), "w ".repeat(100));
+        assert_eq!(start_of(&text, 100).unwrap(), text[..100]);
+    }
+
+    #[test]
+    fn every_string_of_a_json_value_is_redacted_and_a_named_one_goes_whole() {
+        let mut value = serde_json::json!({
+            "runs": [{"evidence": "deploy --token 0f1e2d3c0f1e2d3c0f1e2d3c0f1e2d3c", "n": 3}],
+            "password": "correct horse",
+            "path": "/data/run-logs/a.jsonl",
+        });
+        redact_value(&mut value);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "runs": [{"evidence": "deploy --token <redacted>", "n": 3}],
+                "password": "<redacted>",
+                "path": "/data/run-logs/a.jsonl",
+            })
+        );
+    }
 
     /// The daemon's own settings, as a service file, a shell line, a process
     /// listing and a JSON dump inside a JSON string write them.

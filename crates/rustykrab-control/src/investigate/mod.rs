@@ -431,8 +431,8 @@ pub enum Inclusion {
 }
 
 fn clip(text: &str) -> String {
-    match text.char_indices().nth(TEXT_MAX) {
-        Some((cut, _)) => format!("{}... [cut]", &text[..cut]),
+    match redact::start_of(text, TEXT_MAX) {
+        Some(kept) => format!("{kept}... [cut]"),
         None => text.to_string(),
     }
 }
@@ -1315,4 +1315,16 @@ pub(crate) fn log_dirs(history: &FailureHistory) -> Vec<PathBuf> {
         }
     }
     dirs.into_keys().collect()
+}
+
+#[cfg(test)]
+mod clip_tests {
+    #[test]
+    fn a_text_clipped_inside_a_password_keeps_none_of_it() {
+        let url = "postgres://bob:aB3dE5fG7hJ9kL2m@db.example/x";
+        let before = "w".repeat(super::TEXT_MAX - 24);
+        let kept = super::clip(&format!("{before} {url} refused"));
+        assert!(kept.contains("postgres://bob:"));
+        assert!(!kept.contains("aB3d"));
+    }
 }

@@ -30,6 +30,7 @@ use std::sync::Arc;
 use crate::errors::{classify, Context, FailureInput, GapKind, ProviderProblem};
 use crate::graph::FilingSource;
 use crate::handle::{AnswerReply, JudgmentView};
+use crate::investigate::redact::{redact, start_of};
 use crate::questions::{
     compile, route, same_question, stated_default, Asked, Judgment, Route, RouteContext,
 };
@@ -443,9 +444,16 @@ impl Controller {
             } else {
                 continue;
             };
+            // The question is a worker's words, and so is what research
+            // found. The owner's answer stays as they gave it.
+            let answer = if by.as_deref().is_some_and(is_owner) {
+                answer
+            } else {
+                redact(&answer).text
+            };
             lines.push(format!(
                 "Asked \"{}\": answered {} (by {})",
-                q.text.trim(),
+                redact(q.text.trim()).text,
                 answer.trim(),
                 answered_by_words(by.as_deref())
             ));
@@ -764,7 +772,10 @@ impl Controller {
             let draft = WorkItemDraft {
                 tmp: Some(tmp.clone()),
                 kind: Some(WorkKind::Research),
-                title: format!("Research: {}", text.chars().take(100).collect::<String>()),
+                title: format!(
+                    "Research: {}",
+                    start_of(text, 100).unwrap_or_else(|| text.clone())
+                ),
                 objective: format!(
                     "Find the answer to a question {} asked: {text}",
                     short(&item.id)
@@ -1087,7 +1098,10 @@ impl Controller {
                 &item.id,
                 worker,
                 ResultReport {
-                    summary: format!("Asked: {}", text.chars().take(200).collect::<String>()),
+                    summary: format!(
+                        "Asked: {}",
+                        start_of(&text, 200).unwrap_or_else(|| text.clone())
+                    ),
                     blocked: Some(BlockedReport {
                         reason: kind.blocked_reason(),
                         detail: text,

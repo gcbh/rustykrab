@@ -767,10 +767,11 @@ impl Controller {
                         &item.id,
                         rustykrab_core::work::EventKind::Comment,
                         &format!("worker:{worker}"),
-                        format!(
-                            "Agent reported: {}",
-                            result.summary.trim().chars().take(900).collect::<String>()
-                        ),
+                        format!("Agent reported: {}", {
+                            let said = result.summary.trim();
+                            crate::investigate::redact::start_of(said, 900)
+                                .unwrap_or_else(|| said.to_string())
+                        }),
                     );
                 }
                 self.judge(b, &item, worker, result).await?
@@ -2625,7 +2626,8 @@ impl Controller {
 
 /// Start `worker` on `brief` under tokio, with the run binding the work
 /// tools read their provenance from. Its heartbeat is
-/// [`Controller::spawn_run`]'s to start.
+/// [`Controller::spawn_run`]'s to start. The worker gets the brief with the
+/// secrets earlier runs wrote down taken out (`outgoing.rs`).
 fn spawn(worker: Arc<dyn Worker>, brief: Brief, since: DateTime<Utc>) -> Run {
     let name = worker.name().to_string();
     let run_id = brief.run.clone().unwrap_or_default();
@@ -2642,8 +2644,16 @@ fn spawn(worker: Arc<dyn Worker>, brief: Brief, since: DateTime<Utc>) -> Run {
         item: brief.item.clone(),
         actor: format!("worker:{name}"),
     };
-    let handle =
-        tokio::spawn(WORK_RUN_CONTEXT.scope(binding, async move { worker.run(brief).await }));
+    let handle = tokio::spawn(WORK_RUN_CONTEXT.scope(binding, async move {
+        // In the run's own task, so a long project history costs the tick
+        // nothing. A panic here ends the run before its worker sees a word.
+        let clean = || super::outgoing::without_secrets(brief);
+        let brief = match tokio::runtime::Handle::current().runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::CurrentThread => clean(),
+            _ => tokio::task::block_in_place(clean),
+        };
+        worker.run(brief).await
+    }));
     Run {
         worker: name,
         isolated_repo,

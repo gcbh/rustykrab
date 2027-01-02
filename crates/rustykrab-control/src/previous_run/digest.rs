@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::session::{Entry, Session};
-use crate::investigate::redact::{redact, REDACTED};
+use crate::investigate::redact::{redact, redact_value};
 
 /// The most a digest may add to a prompt, in characters.
 pub const DIGEST_MAX: usize = 12_000;
@@ -196,24 +196,6 @@ fn only_intent(text: &str) -> bool {
 
 /// `session` with the recognised secrets taken out of each text.
 fn without_secrets(session: &Session) -> Session {
-    fn value(v: &mut Value) {
-        match v {
-            Value::String(text) => *text = redact(text).text,
-            Value::Array(all) => all.iter_mut().for_each(value),
-            Value::Object(all) => {
-                for (name, v) in all.iter_mut() {
-                    value(v);
-                    // `{"password": "..."}`, where only the name tells.
-                    if let Some(text) = v.as_str().filter(|t| t.len() <= 500) {
-                        if redact(&format!("{name}: {}", Value::from(text))).count > 0 {
-                            *v = REDACTED.into();
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     let mut session = session.clone();
     for entry in &mut session.entries {
         match entry {
@@ -224,7 +206,7 @@ fn without_secrets(session: &Session) -> Session {
             | Entry::Summary(text)
             | Entry::Note(text)
             | Entry::Result { text, .. } => *text = redact(text).text,
-            Entry::Call { args, .. } => value(args),
+            Entry::Call { args, .. } => redact_value(args),
         }
     }
     for (text, _) in &mut session.tasks {

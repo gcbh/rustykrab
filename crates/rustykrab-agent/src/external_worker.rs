@@ -2837,16 +2837,26 @@ fn short(id: &str) -> String {
 
 /// The last `max` characters of `text`.
 fn tail(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
+    match rustykrab_control::investigate::redact::end_of(text, max) {
+        Some(kept) => format!("...{kept}"),
+        None => text.to_string(),
     }
-    let skip = count - max;
-    format!("...{}", text.chars().skip(skip).collect::<String>())
 }
 
 #[cfg(test)]
 mod tests {
+    /// The cut leaves the option's name behind and keeps its value.
+    #[test]
+    fn a_tail_that_starts_after_a_secrets_name_keeps_none_of_its_value() {
+        let after = "w ".repeat(290);
+        let text = format!("deploy --token {} {after}", "0f1e".repeat(8));
+        let kept = super::tail(&text, after.len() + 33);
+        assert!(kept.ends_with(&after), "{kept}");
+        assert!(!kept.contains("0f1e"), "{kept}");
+        // With no secret at the cut, the text is as the agent wrote it.
+        assert_eq!(super::tail("one two", 5), "...e two");
+    }
+
     #[test]
     fn model_probe_claims_are_removed_without_losing_host_commands_or_ordinary_artifacts() {
         use super::*;

@@ -15,6 +15,9 @@
 //!   lines from that run's window, bounded and with secrets redacted
 //!   ([`super::daemon_log`], [`super::redact`]).
 //!
+//! What earlier runs typed or said in the history is redacted the same way
+//! before it is written.
+//!
 //! Every file is written readable by its owner only. [`Kit`] is what the
 //! brief carries: the paths, the directories outside its worktree the run
 //! is meant to read (the bundle, the session logs, kept worktrees of the
@@ -236,6 +239,14 @@ fn earlier_fix(fix: &FixRecord) -> EarlierFix {
     }
 }
 
+/// `history` with the secrets earlier runs typed or repeated taken out: the
+/// bundle is read by a worker, and [`super::failure_history`] by the owner.
+fn without_secrets(history: &FailureHistory) -> std::io::Result<FailureHistory> {
+    let mut value = serde_json::to_value(history).map_err(std::io::Error::other)?;
+    super::redact::redact_value(&mut value);
+    serde_json::from_value(value).map_err(std::io::Error::other)
+}
+
 /// Write the bundle for one run of a fix item and return the kit its brief
 /// carries. Blocking: it reads the daemon log and writes files.
 pub fn write(request: &Request<'_>, mut history: FailureHistory) -> std::io::Result<Kit> {
@@ -367,7 +378,7 @@ pub fn write(request: &Request<'_>, mut history: FailureHistory) -> std::io::Res
     };
     let bundle = Bundle {
         bundle: header,
-        history,
+        history: without_secrets(&history)?,
     };
     let json = serde_json::to_string_pretty(&bundle).map_err(std::io::Error::other)?;
     write_private(&bundle_path, json.as_bytes())?;
